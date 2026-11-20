@@ -10,9 +10,9 @@
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <maven.compiler.source>20</maven.compiler.source>
-    <maven.compiler.target>20</maven.compiler.target>
-    <rw.plugin.api.version>0.9.3</rw.plugin.api.version>
+    <maven.compiler.source>25</maven.compiler.source>
+    <maven.compiler.target>25</maven.compiler.target>
+    <rw.plugin.api.version>0.9.3.2</rw.plugin.api.version>
   </properties>
 
   <dependencies>

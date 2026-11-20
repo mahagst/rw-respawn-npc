@@ -25,3 +25,6 @@ Beobachtungen:
 - Generation-Timer prüfen: reicht timer == null + kill, oder braucht ihr die Generation wirklich gegen Race nach Cancel?
 - loadMaps+start zu einem enable() wenn Guard-Load-Reihenfolge es erlaubt
 - Repository splitten (RespawnRepo / GuardRepo)
+
+## Performance improvements
+- mit den enter chunk events arbeiten um mehrere npcs die zusammen in einem bereich sind zusammen zu fassen damit nicht jeder ständig geprüft werden muss.
