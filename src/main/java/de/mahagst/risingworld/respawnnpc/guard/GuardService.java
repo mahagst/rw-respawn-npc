@@ -75,6 +75,11 @@ public final class GuardService {
 	private static final float TURN_STEP_SECONDS = 0.05f;
 	/** Short pause after the last turn step before locking. */
 	private static final float LOCK_AFTER_TURN_SECONDS = 0.25f;
+	/**
+	 * When true, {@code isAlerted} cancels walk via {@link #enterCombat} (proximity bands + walk gates).
+	 * Needed because an active API {@code moveTo} still prioritizes the walk target over combat.
+	 */
+	private static final boolean INTERCEPT_ALERTED = true;
 
 	private final Plugin plugin;
 	private final RespawnRepository repository;
@@ -389,7 +394,7 @@ public final class GuardService {
 			watch.moveIssuedAtMs = now;
 		} else if (now - watch.moveIssuedAtMs >= WALK_TIMEOUT_MS) {
 			// Timeout is wall-clock since last moveTo, not "no progress". A walking NPC
-			// can still get a fresh command. API has no active-moveTo query (0.9.3);
+			// can still get a fresh command. API has no active-moveTo query (0.9.4);
 			// a new call is assumed to replace the target. If the engine later exposes
 			// progress / active-move, couple retry to stalled movement instead.
 			sendToPost(live, post);
@@ -469,7 +474,7 @@ public final class GuardService {
 	}
 
 	private void startIdleProximityIfNeeded() {
-		if (posts.isEmpty()) {
+		if (!INTERCEPT_ALERTED || posts.isEmpty()) {
 			return;
 		}
 		if (idleProximityTimer != null && !idleProximityTimer.isKilled()) {
@@ -579,6 +584,9 @@ public final class GuardService {
 	 * Cancel walk, unlock, drop watch. Walk/return ticks skip this id until {@link #leaveCombat}.
 	 */
 	private void enterCombat(long respawnId) {
+		if (!INTERCEPT_ALERTED) {
+			return;
+		}
 		if (!combat.add(respawnId)) {
 			return;
 		}
@@ -1017,7 +1025,7 @@ public final class GuardService {
 	 * Does not change rotation; facing is applied on arrive.
 	 * <p>
 	 * The API exposes no active-moveTo query or cancel. Calling {@code moveTo} again is assumed
-	 * to discard the previous target (Rising World 0.9.3). If the engine later queues targets
+	 * to discard the previous target (Rising World 0.9.4). If the engine later queues targets
 	 * or reports movement progress, couple the 30s re-issue to stalled movement instead of
 	 * wall-clock since the last command.
 	 */
@@ -1040,7 +1048,7 @@ public final class GuardService {
 
 	/**
 	 * Stop walking by issuing {@code moveTo} at the current position.
-	 * API has no cancel; a new {@code moveTo} replaces the previous target (0.9.3).
+	 * API has no cancel; a new {@code moveTo} replaces the previous target (0.9.4).
 	 */
 	private static void cancelWalkInPlace(Npc npc) {
 		unlockIfNeeded(npc);

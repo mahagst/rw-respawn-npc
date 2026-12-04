@@ -1,5 +1,4 @@
 # Guard ideas
-
 Core now: spawn -> walk to post -> arrive -> turn -> lock.
 
 - ~~Player gate: if no player within a distance the constant checks should be paused or extended~~ Combat proximity bands: idle 30s player-to-post, medium 2s at 160m, fast 0.25s at 56m + `isAlerted` -> combat, 12s until `!isAlerted` then return-to-post.
@@ -28,3 +27,17 @@ Beobachtungen:
 
 ## Performance improvements
 - mit den enter chunk events arbeiten um mehrere npcs die zusammen in einem bereich sind zusammen zu fassen damit nicht jeder ständig geprüft werden muss.
+---
+
+## 2026-12-04 Improvement-development after the api update
+
+### Beobachtungen
+- `npc.moveTo()` nutzt die verbesserte Wegfindung, ABER der alerted state lässt ihn trotzdem erst zum Ziel laufen.
+    Ja Scheiße, dann brauch ich den alerted watcher ja doch noch... *würg*
+- Aus irgendeinem Grund triggert der Arrival-Event nach einem `moveTo()` nicht mehr, obwohl die Koordinaten am Posten sind.
+    NPC fängt dann am Posten an zu wandern und wird dann "eingesammelt" und erst dann triggert der Arrival-Event.
+    Nach weiteren Tests betrifft dieses Verhalten nur einen meiner Test-NPCs. Ich vermute das der moveTo() nicht mehr ganz so präzise ist wie vorher. *würg*
+    Jetzt hab ich grad einen NPC der im wandering state ist und nicht mehr eingesammelt wird... nach einiger zeit wurde er dann wieder erfolgreich eingesammelt. eventuell ist irgendwas mit dem arrival-timer nicht ganz so rund?
+- NPCs die am Posten locked sind greifen immer noch nicht an wenn sie alerted sind...
+    Dreck, dann brauch ich den wirklich ekligen watcher-teil auch noch... *WÜRG*
+- Wenn kein Spieler in der Nähe ist wird ein `walking` npc an seinen Posten teleportiert und korrekt gedreht+locked.

@@ -1,6 +1,6 @@
 # AGENTS.md -- rw-respawn-npc
 
-Rising World server plugin (Unity API **0.9.3.2**): register an NPC with a snapshot and spawn pose; after death a one-shot timer respawns it. Optional guard post: after spawn the NPC walks there via `moveTo` (pose separate from spawn). If it leaves, a slow return tick sends it back. If it fights, walk is cancelled until it is no longer alerted.
+Rising World server plugin (Unity API **0.9.4**): register an NPC with a snapshot and spawn pose; after death a one-shot timer respawns it. Optional guard post: after spawn the NPC walks there via `moveTo` (pose separate from spawn). If it leaves, a slow return tick sends it back. If it fights, walk is cancelled until it is no longer alerted.
 
 Chat with the user in German. Code, identifiers, and commits in English. ASCII punctuation in files (`--`, `...`, `->`); German umlauts in prose are fine.
 
@@ -158,7 +158,7 @@ No migration runner. `CREATE TABLE IF NOT EXISTS` + permanent `SqliteSchema.ensu
 
 - Java **25**. JAR name `RespawnNpc`. Deploy: `plugins/RespawnNpc/RespawnNpc.jar`.
 - `plugin.yml` in JAR as `resources/plugin.yml` (`src/main/resources/resources/plugin.yml`).
-- Dependency: `net.rising-world:plugin-api:0.9.3.2` (`provided`), bootstrap once into `.m2`.
+- Dependency: `net.rising-world:plugin-api:0.9.4` (`provided`), bootstrap once into `.m2`.
 
 ```powershell
 .\_tools\bootstrap-libs.ps1 -P rw-respawn-npc
@@ -172,7 +172,7 @@ PowerShell: quote `-D...` args.
 - Package: `de.mahagst.risingworld.respawnnpc` (+ `.guard`).
 - Smallest sensible change. LF only.
 - `notes.md` = scratch/API discussion; this file is the spec. `ideas.md` = later guard ideas.
-- Read Javadoc 0.9.3.2 before new API calls.
+- Read Javadoc 0.9.4 before new API calls.
 - `respawn_id` is identity; NPC global id is the current body only.
 - Capture never on death. Death hot path: RAM map first.
 - Spawn pose != guard post. `/respawn-update pose` never changes guard.
