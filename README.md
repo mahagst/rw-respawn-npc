@@ -8,10 +8,10 @@ install nothing.
 Not a perfect clone: every readable field is stored; only fields with setters  
 are restored. Secondary hand + pregnancy are capture-only for later APIs.
 
-| Item    | Value                             |
-| ------- | --------------------------------- |
-| API     | Rising World Plugin API **0.9.4** |
-| License | MIT -- [LICENSE](LICENSE)         |
+| Item    | Value                               |
+| ------- | ----------------------------------- |
+| API     | Rising World Plugin API **0.9.4.5** |
+| License | MIT -- [LICENSE](LICENSE)           |
 
 ## How it works
 1. Stand at the respawn spot and face the desired direction.

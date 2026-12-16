@@ -3,6 +3,10 @@ All notable changes to RespawnNpc are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);  
 versioning follows [SemVer](https://semver.org/).
 
+## [1.0.2] - 2026-12-16
+### Changed
+- Target Plugin API raised to **0.9.4.5**.
+
 ## [1.0.1] - 2026-12-16
 ### Changed
 - Target Plugin API raised to **0.9.4**; build targets Java **25**.
@@ -47,7 +51,8 @@ versioning follows [SemVer](https://semver.org/).
 - `SqliteSchema.ensureColumn` for schema evolution.
 - Optional `#id` targeting for several commands.
 
-[1.0.1]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.0...HEAD
+[1.0.2]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/mahagst/rw-respawn-npc/compare/v0.9.3...v1.0.0
 [0.9.3]: https://github.com/mahagst/rw-respawn-npc/compare/v0.8.7...v0.9.3
 [0.8.7]: https://github.com/mahagst/rw-respawn-npc/compare/v0.7.3...v0.8.7

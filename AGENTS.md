@@ -1,5 +1,5 @@
 # rw-respawn-npc - NPC respawn + optional guard
-Rising World server plugin (Unity API **0.9.4**): register NPC with snapshot +  
+Rising World server plugin (Unity API **0.9.4.5**): register NPC with snapshot +  
 spawn pose; after death a one-shot timer respawns it. Optional guard post:  
 `moveTo` after spawn; return tick if away; combat cancels walk until not alerted.
 
