@@ -1,6 +1,6 @@
 name: RespawnNpc
 main: de.mahagst.risingworld.respawnnpc.RespawnNpcPlugin
-version: 1.0.0
+version: 1.0.1
 api: 0.9.4
 author: mahagst
 description: Respawn NPCs after death
