@@ -1,7 +1,7 @@
 # rw-respawn-npc - NPC respawn + optional guard
 Rising World server plugin (Unity API **0.9.4.5**): register NPC with snapshot +  
 spawn pose; after death a one-shot timer respawns it. Optional guard post:  
-`moveTo` after spawn; return tick if away; combat cancels walk until not alerted.
+`moveTo` after spawn; combat via `NpcAlertChangeEvent`.
 
 See root [`AGENTS.md`](../AGENTS.md) for chat language, Javadoc, and disable rules.
 
@@ -10,7 +10,7 @@ See root [`AGENTS.md`](../AGENTS.md) for chat language, Javadoc, and disable rul
 RespawnNpcPlugin   -- lifecycle, admin, commands, LoS/#id focus
 RespawnService     -- timers, death -> schedule, spawn/apply; update flags
 RespawnFormat      -- info/list chat lines
-guard/             -- GuardService + GuardPost (RAM; no Listener)
+guard/             -- GuardService (Listener) + GuardPost (RAM)
 RespawnRepository  -- SQLite: respawn_npcs + guard_posts
 NpcSnapshot        -- capture / apply settable fields
 Pose               -- lookYaw / faceYaw (respawn must not import guard)
@@ -29,9 +29,8 @@ Load failure: `abortEnable()` (no timers/walks). No second plugin / guard.db.
 4. NpcDeathEvent -> next_respawn = world time + interval; one-shot Timer
 5. Timer -> re-check world time -> spawn + apply + rebind
 6. Guard: settle 2s -> moveTo post -> arrive (xz <= 0.1) -> turn + lock
-7. Away -> 10s return tick -> walk again
-8. Player near post (160m) -> medium; walking/at-post + player within 56m -> fast
-   isAlerted -> combat (cancel walk). 12s until !alerted -> medium/away
+7. NpcAlertChangeEvent: alerted -> combat (cancelMoveTo, unlock);
+   None -> leave combat (lock if at post, else walk now)
 ```
 
 Death never overwrites the snapshot.
@@ -81,7 +80,7 @@ Interval: `0` or less -> `MIN_TEST_SECONDS`; else cap at **86400** s.
 NpcDeathEvent
   -> map miss / already pending: return
   -> next_respawn = getIngameTimestamp() + interval (abort if DB write fails)
-  -> one-shot Timer; onPending -> guard drops proximity + watch
+  -> one-shot Timer; onPending -> guard drops combat + watch
   -> onRespawnDue: re-check world time, spawn + apply + complete + rebind
   -> spawn/DB fail: delete default body if any; scheduleRetry 30s
 ```
@@ -92,23 +91,17 @@ bodies synchronously in `start`. Do not spawn missing idle bodies
 (`getNpc == null` may mean unloaded).
 
 ### Guard runtime (RAM only)
-Status: `combat` / `walking` / `at post` / `away`. Combat and pending skip  
-walk/return.
+Status: `combat` / `walking` / `at post` (list may show `away` if off-post  
+without a watch -- no auto-resume). Combat and pending skip walk.
 
 Walk: `moveTo` -> far poll 2 s until within 1 m -> near poll 0.25 s until  
 arrive (`dist^2 <= 0.1^2` xz) -> turn -> lock + `setPosition` post. Re-`moveTo`  
 after 30 s without arrive. Watch only while walking.
 
-Return: 10 s tick while posts exist; living `away` -> `startWalk` unless  
-`isAlerted` (then combat).
-
-Combat bands while posts exist:
-- idle 30 s: player-to-post within 160 m -> `medium`
-- medium 2 s: promote to `fast` if walking/at post and player within 56 m of NPC
-- fast 0.25 s: `isAlerted` -> `enterCombat` (cancel walk, unlock)
-- combat 12 s: missing body or `!isAlerted` -> `leaveCombat` -> `medium` / `away`
-- `isAlerted` also gated before `moveTo` and before lock
-- `onBodyReplaced` -> settle+walk if post exists; `onPending` clears bands
+Combat (event only):
+- `NpcAlertChangeEvent` != `None` -> `enterCombat` (`cancelMoveTo`, unlock, drop watch)
+- `None` -> `leaveCombat` (at post -> turn/lock; else walk now)
+- `onBodyReplaced` -> settle+walk if post exists; `onPending` clears combat/watch
 
 Startup: at post -> lock; off-post -> walk; pending/missing skipped.
 
@@ -117,7 +110,7 @@ One file per world. `foreign_keys=ON`, `journal_mode=DELETE`. Close on disable
 (no WAL checkpoint).
 
 RAM: `npcIdToRespawnId`, `byRespawnId` (`RespawnState`). Guard posts + watches  
-- combat bands in `GuardService`. Death filter uses RAM (no full-row DB).  
+- combat set in `GuardService`. Death filter uses RAM (no full-row DB).  
 DB writes only on enable load / make / remove / updates. Writes return false on  
 SQL failure; RAM/chat only after success.
 

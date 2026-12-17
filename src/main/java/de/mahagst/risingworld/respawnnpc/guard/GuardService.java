@@ -31,13 +31,12 @@ import net.risingworld.api.utils.Vector3f;
  * far-poll until within {@value #NEAR_DIST}, then near-poll until {@value #ARRIVE_DIST},
  * step-turn to post yaw, then {@code setLocked(true)}.
  * While walking (including turn), a {@link Watch} is kept in {@link #watches}; after lock the watch is removed.
- * A slow return tick sends living {@code away} guards back to the post ({@code startWalk}).
  * Walk {@code moveTo} is re-issued after {@link #WALK_TIMEOUT_SECONDS} without arrive.
  * <p>
- * Combat: {@link NpcAlertChangeEvent} enters/leaves {@code combat} (walk cancelled via
- * {@link Npc#cancelMoveTo()}). Walk/return ticks also gate on {@link Npc#isAlerted()} as a
- * safety belt. Combat NPCs are ignored by walk/return ticks. Pending death timers drop out
- * until a new body.
+ * Guard status is {@code walking} / {@code at post} / {@code combat}. Combat is entered and
+ * left only via {@link NpcAlertChangeEvent}: cancel {@code moveTo}, unlock; on calm, lock
+ * again if at post else {@code startWalk}. Walk ticks skip combat ids. Pending death timers
+ * drop out until a new body.
  */
 public final class GuardService implements Listener {
 	/** Delay after body spawn before issuing {@code moveTo} (lets the body settle). */
@@ -55,8 +54,6 @@ public final class GuardService implements Listener {
 	/** Re-issue {@code moveTo} if still not arrived after this many seconds. */
 	private static final float WALK_TIMEOUT_SECONDS = 30f;
 	private static final long WALK_TIMEOUT_MS = (long) (WALK_TIMEOUT_SECONDS * 1000f);
-	/** Slow scan: living {@code away} guards get {@link #startWalk}. */
-	private static final float RETURN_SECONDS = 10f;
 	/** Number of discrete yaw steps when facing the post (API has no turn animation). */
 	private static final int TURN_STEPS = 8;
 	private static final float TURN_STEP_SECONDS = 0.05f;
@@ -74,18 +71,16 @@ public final class GuardService implements Listener {
 	private final Map<Long, GuardPost> posts = new HashMap<>();
 	/** Active walks: respawnId -> watch. Absent after lock is not automatically "at post". */
 	private final Map<Long, Watch> watches = new HashMap<>();
-	/** Alerted guards; walk/return ticks skip these. */
+	/** Alerted guards; walk ticks skip these. */
 	private final Set<Long> combat = new HashSet<>();
 	/** Walkers already within {@link #NEAR_DIST}; the 0.25s tick iterates only this set. */
 	private final Set<Long> nearWatches = new HashSet<>();
-	/** Death-timer pending; kept out of walk/return until {@link #onBodyReplaced}. */
+	/** Death-timer pending; kept out of walk until {@link #onBodyReplaced}. */
 	private final Set<Long> pending = new HashSet<>();
 	/** Far arrive-poll; running only while {@link #watches} is not empty. */
 	private Timer globalTimer;
 	/** Fast arrive-poll; running only while {@link #nearWatches} is not empty. */
 	private Timer nearTimer;
-	/** Slow away-return scan; running only while {@link #posts} is not empty. */
-	private Timer returnTimer;
 	/** True after {@link #startWalks()} registered this as an event listener. */
 	private boolean listening;
 
@@ -146,7 +141,6 @@ public final class GuardService implements Listener {
 				startWalk(respawnId, npc.getGlobalID());
 			}
 		}
-		startReturnTickIfNeeded();
 		if (!listening) {
 			plugin.registerEventListener(this);
 			listening = true;
@@ -163,7 +157,6 @@ public final class GuardService implements Listener {
 			plugin.unregisterEventListener(this);
 			listening = false;
 		}
-		stopReturnTick();
 		stopNearTick();
 		stopGlobalTick();
 		for (Watch watch : watches.values()) {
@@ -177,8 +170,8 @@ public final class GuardService implements Listener {
 	}
 
 	/**
-	 * Engine alert state changed. Only guards with a post; non-guards ignored via RAM maps.
-	 * {@code None} -> leave combat; any alerted state ({@link Npc#isAlerted()}) -> enter combat.
+	 * Sole combat enter/leave trigger. Only guards with a post; non-guards ignored via RAM maps.
+	 * {@code None} -> {@link #leaveCombat}; any other alert state -> {@link #enterCombat}.
 	 */
 	@EventMethod
 	public void onNpcAlertChange(NpcAlertChangeEvent event) {
@@ -229,17 +222,13 @@ public final class GuardService implements Listener {
 		combat.remove(respawnId);
 		pending.remove(respawnId);
 		posts.remove(respawnId);
-		if (posts.isEmpty()) {
-			stopReturnTick();
-		}
 	}
 
 	/**
 	 * Short status for {@code /respawn-list} / info colouring.
 	 *
-	 * @return {@code ""} if not a guard; {@code "combat"} if alerted;
-	 *         {@code "walking"} if a watch exists; {@code "at post"} if the living body
-	 *         is at the post; else {@code "away"}
+	 * @return {@code ""} if not a guard; {@code "combat"} / {@code "walking"} / {@code "at post"};
+	 *         else {@code "away"} (off-post, not walking -- no auto-resume)
 	 */
 	public String statusOf(long respawnId) {
 		GuardPost post = posts.get(respawnId);
@@ -306,7 +295,6 @@ public final class GuardService implements Listener {
 		leaveCombat(respawnId, null);
 		GuardPost post = new GuardPost(respawnId, pos.x, pos.y, pos.z, yaw);
 		posts.put(respawnId, post);
-		startReturnTickIfNeeded();
 		if (isAtPost(live.getPosition(), post)) {
 			finishArrive(respawnId, live.getGlobalID(), post);
 		} else {
@@ -331,9 +319,6 @@ public final class GuardService implements Listener {
 		stopWatch(respawnId);
 		combat.remove(respawnId);
 		posts.remove(respawnId);
-		if (posts.isEmpty()) {
-			stopReturnTick();
-		}
 		player.sendTextMessage("Guard removed (#" + respawnId + ").");
 	}
 
@@ -361,7 +346,7 @@ public final class GuardService implements Listener {
 
 	/**
 	 * One arrive-poll step: stop if body/post gone; finish arrive if close enough;
-	 * otherwise issue or re-issue {@code moveTo}. {@code isAlerted} -> combat instead of walk.
+	 * otherwise issue or re-issue {@code moveTo}. Combat is event-driven, not polled here.
 	 * Updates {@link #nearWatches} from the same position read.
 	 */
 	private void walkTick(long respawnId) {
@@ -382,10 +367,6 @@ public final class GuardService implements Listener {
 		float distSq = distSqXZ(pos, post);
 		if (distSq <= ARRIVE_DIST_SQ) {
 			finishArrive(respawnId, live.getGlobalID(), post);
-			return;
-		}
-		if (live.isAlerted()) {
-			enterCombat(respawnId);
 			return;
 		}
 		long now = System.currentTimeMillis();
@@ -451,31 +432,9 @@ public final class GuardService implements Listener {
 		nearTimer = null;
 	}
 
-	private void startReturnTickIfNeeded() {
-		if (posts.isEmpty()) {
-			return;
-		}
-		if (returnTimer != null && !returnTimer.isKilled()) {
-			return;
-		}
-		returnTimer = new Timer(
-				RETURN_SECONDS,
-				RETURN_SECONDS,
-				-1,
-				() -> plugin.enqueue(this::returnTick));
-		returnTimer.start();
-	}
-
-	private void stopReturnTick() {
-		if (returnTimer != null && !returnTimer.isKilled()) {
-			returnTimer.kill();
-		}
-		returnTimer = null;
-	}
-
 	/**
 	 * Cancel walk via {@link Npc#cancelMoveTo()}, unlock, drop watch.
-	 * Walk/return ticks skip this id until {@link #leaveCombat}.
+	 * Walk ticks skip this id until {@link #leaveCombat}.
 	 */
 	private void enterCombat(long respawnId) {
 		if (!combat.add(respawnId)) {
@@ -493,13 +452,13 @@ public final class GuardService implements Listener {
 	}
 
 	/**
-	 * Leave combat and either settle a new body or leave the same body as {@code away}/{@code at post}.
-	 * Return tick picks up away guards; event drives this for calm-down.
+	 * Leave combat. New body -> settle+walk. Same body after calm: lock if at post, else walk now.
+	 * No-op when the id was not in combat.
 	 *
 	 * @param newBody replacement NPC after spawn, or {@code null} when the same body left combat
 	 */
 	private void leaveCombat(long respawnId, Npc newBody) {
-		combat.remove(respawnId);
+		boolean wasCombat = combat.remove(respawnId);
 		if (newBody != null) {
 			pending.remove(respawnId);
 			if (!posts.containsKey(respawnId)) {
@@ -507,34 +466,23 @@ public final class GuardService implements Listener {
 				return;
 			}
 			scheduleWalk(respawnId, newBody.getGlobalID(), SETTLE_SECONDS);
-		}
-	}
-
-	/**
-	 * Every {@value #RETURN_SECONDS}s: living guards that are {@code away} (post, no watch, not at post)
-	 * get {@link #startWalk}. Missing/dead bodies and {@code at post} / {@code walking} / {@code combat} are skipped.
-	 */
-	private void returnTick() {
-		if (returnTimer == null) {
 			return;
 		}
-		for (GuardPost post : posts.values()) {
-			long respawnId = post.respawnId();
-			if (combat.contains(respawnId) || watches.containsKey(respawnId) || pending.contains(respawnId)) {
-				continue;
-			}
-			Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-			if (live.isEmpty()) {
-				continue;
-			}
-			Npc npc = live.get();
-			if (isAtPost(npc.getPosition(), post)) {
-				continue;
-			}
-			if (npc.isAlerted()) {
-				enterCombat(respawnId);
-				continue;
-			}
+		if (!wasCombat || pending.contains(respawnId)) {
+			return;
+		}
+		GuardPost post = posts.get(respawnId);
+		if (post == null) {
+			return;
+		}
+		Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
+		if (live.isEmpty()) {
+			return;
+		}
+		Npc npc = live.get();
+		if (isAtPost(npc.getPosition(), post)) {
+			finishArrive(respawnId, npc.getGlobalID(), post);
+		} else {
 			startWalk(respawnId, npc.getGlobalID());
 		}
 	}
@@ -592,10 +540,6 @@ public final class GuardService implements Listener {
 		Npc live = World.getNpc(npcId);
 		if (live == null || live.isDead()) {
 			stopWatch(respawnId);
-			return;
-		}
-		if (live.isAlerted()) {
-			enterCombat(respawnId);
 			return;
 		}
 		float fromYaw = 0f;
@@ -659,12 +603,8 @@ public final class GuardService implements Listener {
 			}
 			Npc still = World.getNpc(captured.npcId);
 			GuardPost post = posts.get(respawnId);
-			if (still == null || still.isDead() || post == null) {
+			if (still == null || still.isDead() || post == null || combat.contains(respawnId)) {
 				stopWatch(respawnId);
-				return;
-			}
-			if (still.isAlerted()) {
-				enterCombat(respawnId);
 				return;
 			}
 			if (!isAtPost(still.getPosition(), post)) {
@@ -672,7 +612,7 @@ public final class GuardService implements Listener {
 				return;
 			}
 			still.setLocked(true);
-			// set the position to the post position after lock because it fixes the visual position glitch
+			// Snap after lock -- fixes the visual position glitch at the post.
 			still.setPosition(new Vector3f(post.x(), post.y(), post.z()));
 			stopWatch(respawnId);
 		}));
@@ -828,11 +768,6 @@ public final class GuardService implements Listener {
 	public void listTimers(Player player) {
 		StringBuilder out = new StringBuilder();
 		out.append("<color=#aaaaaa>Guard timers</color>");
-		out.append('\n').append(timerLine(
-				"return",
-				RETURN_SECONDS,
-				isRunning(returnTimer),
-				"posts=" + posts.size()));
 		out.append('\n').append("  <color=#ffffff>" + padRight("combat", 10) + "</color> "
 				+ (combat.isEmpty()
 						? "<color=#888888>off</color>"

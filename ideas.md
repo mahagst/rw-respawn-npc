@@ -2,22 +2,18 @@
 Open items only. Done work lives in code + [AGENTS.md](AGENTS.md).
 
 ## Open
-- More NPC status labels for watchers (pending, walking, at post, stuck, ...)
-- Combat arming uses player-to-post distance for medium. A guard fighting far  
-  from its post never reaches the fast `isAlerted` check. Fine while spawn and  
-  post stay close (no pathfinding). Later: use live NPC position for  
-  walking/away guards.
-- Chunk events to batch NPCs in one area instead of per-NPC polling.
+- More NPC status labels (pending, stuck, ...) if list/info needs them
+- Chunk events to batch NPCs in one area instead of per-NPC arrive polls
+- Arrive event / callback from the API would drop walk far/near polls
 
 ## Discuss
 - Generation timers: is `timer == null` + kill enough, or is generation still  
   needed against races after cancel?
 - Merge `loadMaps` + `start` into one enable path if Guard load order allows.
 - Split repository (RespawnRepo / GuardRepo) -- only if it pays for itself.
+- Turn-step timers vs one-shot `setRotation` + lock (optics only)
 
-## Observations (keep short)
-- `moveTo` uses better pathfinding, but alerted still prefers the move target  
-  first -- alerted watcher still needed.
-- Arrival after `moveTo` can be flaky (wander then collect); may be per-NPC.
-- Locked-at-post NPCs still need the combat watcher to attack when alerted.
-- With no nearby player, a walking NPC can teleport to post and lock correctly.
+## Done (keep out of Open)
+- Combat via `NpcAlertChangeEvent` + `cancelMoveTo` (no proximity bands)
+- Calm resume: lock if at post, else walk immediately
+- Return tick removed (no always-on wander scan)

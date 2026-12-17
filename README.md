@@ -2,8 +2,8 @@
 Server-side Rising World plugin: register an NPC as a quiet respawn point.  
 Stand where it should return, target it, register once. After death a timer  
 starts and a new copy spawns at **your** saved pose. Optional guard post: walk  
-there after spawn, return if it wanders, pause walk during combat. Players  
-install nothing.
+there after spawn; alert events pause the walk until calm. Players install  
+nothing.
 
 Not a perfect clone: every readable field is stored; only fields with setters  
 are restored. Secondary hand + pregnancy are capture-only for later APIs.
@@ -19,8 +19,8 @@ are restored. Secondary hand + pregnancy are capture-only for later APIs.
 3. Run `/make-respawn <minutes>`.
 4. On death: one-shot timer (**world time** -- pause / empty idle do not count).
 5. On due: spawn at **saved player pose**, apply snapshot.
-6. Optional guard (`/make-guard`): walk to post, lock facing on arrival; return  
-   if it leaves; combat pauses the walk until the fight ends.
+6. Optional guard (`/make-guard`): walk to post, lock facing on arrival; alert  
+   events pause the walk (`cancelMoveTo`) until calm, then lock or walk back.
 
 Notes:
 - Snapshot at register / `/respawn-update`, never on death.
@@ -46,7 +46,7 @@ chat or `^` console **with** `/`.
 | `/respawn-remove [#id]`           | Unregister; living NPC stays                              |
 | `/respawn-info [#id]`             | Interval, pending, spawn/current pos                      |
 | `/respawn-list`                   | All registered NPCs                                       |
-| `/respawn-list timer`             | Active guard checks                                       |
+| `/respawn-list timer`             | Active walk ticks + combat set                            |
 | `/make-guard <id>`                | Guard post = your pose; walk + lock on arrive             |
 | `/guard-remove <id>`              | Clear guard post                                          |
 
