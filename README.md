@@ -19,8 +19,8 @@ are restored. Secondary hand + pregnancy are capture-only for later APIs.
 3. Run `/make-respawn <minutes>`.
 4. On death: one-shot timer (**world time** -- pause / empty idle do not count).
 5. On due: spawn at **saved player pose**, apply snapshot.
-6. Optional guard (`/make-guard`): turn and lock if already at the post;  
-   otherwise walk back and check position more often near the post.  
+6. Optional guard (`/make-guard`): lock at the post if already there;  
+   otherwise walk back and poll position until arrival.  
    Alert events interrupt the walk; the guard resumes once calm.
 
 Notes:

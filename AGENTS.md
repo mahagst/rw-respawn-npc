@@ -28,7 +28,7 @@ Load failure: `abortEnable()` (no timers/walks). No second plugin / guard.db.
 3. Optional /make-guard <id> at watch post
 4. NpcDeathEvent -> next_respawn = world time + interval; one-shot Timer
 5. Timer -> re-check world time -> spawn + apply + rebind
-6. Guard return-to-post: at post -> turn and lock;
+6. Guard return-to-post: at post -> face + snap + lock;
    else moveTo and poll position until arrival.
 7. NpcAlertChangeEvent: alerted -> combat (cancelMoveTo, unlock);
    None -> leave combat -> resume return-to-post
@@ -82,8 +82,10 @@ NpcDeathEvent
   -> map miss / already pending: return
   -> next_respawn = getIngameTimestamp() + interval (abort if DB write fails)
   -> one-shot Timer; onPending -> guard drops combat + watch
-  -> onRespawnDue: re-check world time, spawn + apply + complete + rebind
+  -> onRespawnDue: re-check world time, spawn + complete + rebind,
+     then enqueue one tick: apply snapshot + onBodyReplaced
   -> spawn/DB fail: delete default body if any; scheduleRetry 30s
+  -> apply fail (async): delete body; scheduleRetry 30s
 ```
 
 At most one pending Timer per `respawn_id`. Startup migrates legacy unix  
@@ -95,18 +97,16 @@ bodies synchronously in `start`. Do not spawn missing idle bodies
 Status: `combat` / `walking` / `at post` (list may show `away` if off-post  
 without a watch -- no auto-resume). Combat and pending skip walk.
 
-Arrival polls are active only while guard watches exist. The far poll checks
-due walks every 2 s; within 1 world unit (XZ), the near poll also checks every
-0.25 s. Within 0.1 units, start the turn and lock. If still outside that
-threshold 30 s of wall-clock time after `moveTo`, reissue it. Polls skip guards
-that are turning or in combat.
+One arrive poll (0.5 s) runs only while walk watches exist. Within 0.5 world
+units (XZ): face post yaw, snap, lock. If still short 30 s after `moveTo`,
+reissue it. Combat skips the poll.
 
 Combat (event only):
 - `NpcAlertChangeEvent` != `None` -> `enterCombat` (`cancelMoveTo`, unlock, drop watch)
-- `None` -> `leaveCombat` (at post -> turn/lock; else walk now)
+- `None` -> `leaveCombat` (at post -> lock; else walk now)
 - `onBodyReplaced` -> settle+walk if post exists; `onPending` clears combat/watch
 
-Startup: at post -> turn and lock; off-post -> walk; pending/missing skipped.
+Startup: at post -> lock; off-post -> walk; pending/missing skipped.
 
 ## Persistence: SQLite
 One file per world. `foreign_keys=ON`, `journal_mode=DELETE`. Close on disable  

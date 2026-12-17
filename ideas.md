@@ -15,5 +15,6 @@ Open items only. Done work lives in code + [AGENTS.md](AGENTS.md).
 - Combat via `NpcAlertChangeEvent` + `cancelMoveTo` (no proximity bands)
 - Calm resume: lock if at post, else walk immediately
 - Return tick removed (no always-on wander scan)
-- Far/near arrival polls restored. The post Area experiment missed arrivals
-  on Blackpearl, leaving retries to a single position check every 30 s.
+- Single 0.5 s arrive poll + snap lock (ARRIVE_DIST 0.5). Area / nearest /
+  turn-step theater dropped.
+- Temporary PluginLog debug removed; proper logging later.
