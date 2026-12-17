@@ -18,7 +18,7 @@ are restored. Secondary hand + pregnancy are capture-only for later APIs.
 2. Look at an NPC, or stand close if roaming (within 10 blocks).
 3. Run `/make-respawn <minutes>`.
 4. On death: one-shot timer (**world time** -- pause / empty idle do not count).
-5. On due: spawn at **saved player pose**, apply snapshot.
+5. On due: spawn at **saved player pose**, then queue the snapshot for application.
 6. Optional guard (`/make-guard`): lock at the post if already there;  
    otherwise walk back and poll position until arrival.  
    Alert events interrupt the walk; the guard resumes once calm.
@@ -32,7 +32,8 @@ Notes:
 - Respawn is silent; only the admin gets command chat.
 
 ## Commands
-Admin only (`Server_Admins`). Target NPC first (except list / `#id` forms);  
+Admins (`Server_Admins`) and players listed in `ALLOWED_UIDS` only.  
+Target NPC first (except list / `#id` forms);  
 chat or `^` console **with** `/`.
 
 | Command                           | Effect                                                    |
@@ -43,7 +44,7 @@ chat or `^` console **with** `/`.
 | `/respawn-update all`             | Snapshot + spawn pose                                     |
 | `/respawn-update timer <minutes>` | Interval only                                             |
 | `/respawn-update #2 ...`          | Same modes by respawn id                                  |
-| `/respawn-now [#id]`              | Spawn now; delete live body after success                 |
+| `/respawn-now [#id]`              | Delete the live body first, then spawn its replacement    |
 | `/respawn-remove [#id]`           | Unregister; living NPC stays                              |
 | `/respawn-info [#id]`             | Interval, pending, spawn/current pos                      |
 | `/respawn-list`                   | All registered NPCs                                       |
@@ -72,8 +73,8 @@ Plugins/RespawnNpc/<WorldName>.db
 ```
 
 Pending due uses `Server.getIngameTimestamp`. Overdue pending on startup waits  
-~30 s, then the normal timer path. Failed spawn deletes the default body (if  
-any) and retries every 30 s (`pending (retry)`). Missing idle bodies are not  
+~30 s, then the normal timer path. Failed spawns and snapshot errors trigger  
+a 30 s retry (`pending (retry)`) once the due time is saved. Missing idle bodies are not  
 auto-spawned (may be unloaded). Legacy unix `next_respawn` converts once.
 
 Agent/spec details: [AGENTS.md](AGENTS.md).

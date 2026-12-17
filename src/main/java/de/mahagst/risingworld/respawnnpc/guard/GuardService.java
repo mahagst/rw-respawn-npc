@@ -4,14 +4,14 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.LongFunction;
 
 import de.mahagst.risingworld.respawnnpc.Pose;
+import de.mahagst.risingworld.respawnnpc.RespawnFormat;
 import de.mahagst.risingworld.respawnnpc.RespawnRepository;
+import de.mahagst.risingworld.respawnnpc.RespawnService;
 import net.risingworld.api.Plugin;
 import net.risingworld.api.Timer;
 import net.risingworld.api.World;
@@ -45,8 +45,7 @@ public final class GuardService implements Listener {
 
 	private final Plugin plugin;
 	private final RespawnRepository repository;
-	private final LongFunction<Optional<Npc>> livingNpcByRespawnId;
-	private final LongFunction<Optional<Long>> respawnIdByNpcId;
+	private final RespawnService respawn;
 
 	private final Map<Long, GuardPost> posts = new HashMap<>();
 	/** Active walks: presence means status {@code walking}. */
@@ -57,15 +56,11 @@ public final class GuardService implements Listener {
 	private Timer walkTimer;
 	private boolean listening;
 
-	public GuardService(
-			Plugin plugin,
-			RespawnRepository repository,
-			LongFunction<Optional<Npc>> livingNpcByRespawnId,
-			LongFunction<Optional<Long>> respawnIdByNpcId) {
+	/** Use the respawn service's live id maps; posts are loaded separately at startup. */
+	public GuardService(Plugin plugin, RespawnRepository repository, RespawnService respawn) {
 		this.plugin = plugin;
 		this.repository = repository;
-		this.livingNpcByRespawnId = livingNpcByRespawnId;
-		this.respawnIdByNpcId = respawnIdByNpcId;
+		this.respawn = respawn;
 	}
 
 	/** Load posts into RAM. Does not start walks. */
@@ -92,11 +87,10 @@ public final class GuardService implements Listener {
 			if (watches.containsKey(respawnId) || combat.contains(respawnId) || pending.contains(respawnId)) {
 				continue;
 			}
-			Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-			if (live.isEmpty()) {
+			Npc npc = respawn.livingNpcForRespawn(respawnId);
+			if (npc == null) {
 				continue;
 			}
-			Npc npc = live.get();
 			if (isAtPost(npc.getPosition(), post)) {
 				lockAtPost(respawnId, npc, post);
 			} else {
@@ -129,12 +123,8 @@ public final class GuardService implements Listener {
 		if (npc == null) {
 			return;
 		}
-		Optional<Long> mapped = respawnIdByNpcId.apply(npc.getGlobalID());
-		if (mapped.isEmpty()) {
-			return;
-		}
-		long respawnId = mapped.get();
-		if (!posts.containsKey(respawnId) || pending.contains(respawnId)) {
+		Long respawnId = respawn.respawnIdForNpc(npc.getGlobalID());
+		if (respawnId == null || !posts.containsKey(respawnId) || pending.contains(respawnId)) {
 			return;
 		}
 		if (event.getNewAlertState() == Npc.AlertState.None) {
@@ -179,11 +169,8 @@ public final class GuardService implements Listener {
 		if (watches.containsKey(respawnId)) {
 			return "walking";
 		}
-		Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-		if (live.isEmpty()) {
-			return "away";
-		}
-		return isAtPost(live.get().getPosition(), post) ? "at post" : "away";
+		Npc live = respawn.livingNpcForRespawn(respawnId);
+		return live != null && isAtPost(live.getPosition(), post) ? "at post" : "away";
 	}
 
 	/** Post coords for list/info, or empty. */
@@ -192,26 +179,18 @@ public final class GuardService implements Listener {
 		if (post == null) {
 			return "";
 		}
-		return fmtPos(post.x(), post.y(), post.z());
+		return RespawnFormat.fmtPos(post.x(), post.y(), post.z());
 	}
 
 	/** {@code /make-guard}: save post at admin pose, then lock or walk. */
 	public void makeGuard(Player player, long respawnId) {
-		RespawnRepository.FindResult found = repository.find(respawnId);
-		if (!found.ok()) {
-			commandFail(player, "make-guard", respawnId, "database query failed");
+		Npc live = respawn.livingNpcForRespawn(respawnId);
+		if (live == null) {
+			player.sendTextMessage(respawn.isRegistered(respawnId)
+					? "NPC #" + respawnId + " is not alive; cannot set guard."
+					: "Respawn #" + respawnId + " not found.");
 			return;
 		}
-		if (found.row().isEmpty()) {
-			player.sendTextMessage("Respawn #" + respawnId + " not found.");
-			return;
-		}
-		Optional<Npc> liveOpt = livingNpcByRespawnId.apply(respawnId);
-		if (liveOpt.isEmpty()) {
-			player.sendTextMessage("NPC #" + respawnId + " is not alive; cannot set guard.");
-			return;
-		}
-		Npc live = liveOpt.get();
 		Vector3f pos = player.getPosition();
 		if (pos == null) {
 			player.sendTextMessage("Could not read player position.");
@@ -219,7 +198,7 @@ public final class GuardService implements Listener {
 		}
 		float yaw = Pose.lookYaw(player.getViewDirection(), player.getRotation());
 		if (!repository.setGuardPost(respawnId, pos.x, pos.y, pos.z, yaw)) {
-			commandFail(player, "make-guard", respawnId, "database write failed");
+			RespawnFormat.fail(player, "make-guard", respawnId, "database write failed");
 			return;
 		}
 		stopWatch(respawnId);
@@ -232,7 +211,7 @@ public final class GuardService implements Listener {
 			startWalk(respawnId, live.getGlobalID());
 		}
 		player.sendTextMessage("Guard post set (#" + respawnId + ") at "
-				+ fmtPos(pos.x, pos.y, pos.z) + ".");
+				+ RespawnFormat.fmtPos(pos.x, pos.y, pos.z) + ".");
 	}
 
 	/** {@code /guard-remove}: clear DB + RAM post; NPC is not moved. */
@@ -242,7 +221,7 @@ public final class GuardService implements Listener {
 			return;
 		}
 		if (!repository.clearGuardPost(respawnId)) {
-			commandFail(player, "guard-remove", respawnId, "database delete failed");
+			RespawnFormat.fail(player, "guard-remove", respawnId, "database delete failed");
 			return;
 		}
 		stopWatch(respawnId);
@@ -298,7 +277,7 @@ public final class GuardService implements Listener {
 		if (!combat.add(respawnId)) {
 			return;
 		}
-		Npc live = livingNpcByRespawnId.apply(respawnId).orElse(null);
+		Npc live = respawn.livingNpcForRespawn(respawnId);
 		if (watches.containsKey(respawnId)) {
 			if (live != null) {
 				cancelMove(live);
@@ -330,11 +309,10 @@ public final class GuardService implements Listener {
 		if (post == null) {
 			return;
 		}
-		Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-		if (live.isEmpty()) {
+		Npc npc = respawn.livingNpcForRespawn(respawnId);
+		if (npc == null) {
 			return;
 		}
-		Npc npc = live.get();
 		if (isAtPost(npc.getPosition(), post)) {
 			lockAtPost(respawnId, npc, post);
 		} else {
@@ -378,12 +356,11 @@ public final class GuardService implements Listener {
 		if (live != null && !live.isDead()) {
 			return live;
 		}
-		Optional<Npc> rebound = livingNpcByRespawnId.apply(respawnId);
-		if (rebound.isEmpty()) {
-			return null;
+		Npc rebound = respawn.livingNpcForRespawn(respawnId);
+		if (rebound != null) {
+			watch.npcId = rebound.getGlobalID();
 		}
-		watch.npcId = rebound.get().getGlobalID();
-		return rebound.get();
+		return rebound;
 	}
 
 	private Watch putWatch(long respawnId, long npcId) {
@@ -445,15 +422,6 @@ public final class GuardService implements Listener {
 
 	private static boolean isAtPost(Vector3f pos, GuardPost post) {
 		return distSqXZ(pos, post) <= ARRIVE_DIST_SQ;
-	}
-
-	private static String fmtPos(float x, float y, float z) {
-		return String.format(Locale.US, "(%.1f, %.1f, %.1f)", x, y, z);
-	}
-
-	private static void commandFail(Player player, String operation, long respawnId, String detail) {
-		player.sendTextMessage("<color=#ff6666>Failed:</color> " + operation
-				+ " (#" + respawnId + ")\n  <color=#aaaaaa>" + detail + "</color>");
 	}
 
 	/** {@code /respawn-list timer}: combat set and active walk watches. */

@@ -7,10 +7,10 @@ import net.risingworld.api.objects.Player;
 import net.risingworld.api.utils.Vector3f;
 
 /**
- * Chat lines for {@code /respawn-info} and {@code /respawn-list}.
+ * Shared chat formatting for respawn and guard commands.
  * Guard labels and post coords are passed in; this class does not talk to {@code GuardService}.
  */
-final class RespawnFormat {
+public final class RespawnFormat {
 	private RespawnFormat() {
 	}
 
@@ -79,18 +79,23 @@ final class RespawnFormat {
 				+ "   now " + now;
 	}
 
-	static String fmtPos(Vector3f pos) {
+	private static String fmtPos(Vector3f pos) {
 		if (pos == null) {
 			return "-";
 		}
 		return fmtPos(pos.x, pos.y, pos.z);
 	}
 
-	static String fmtPos(float x, float y, float z) {
+	/** Format world coordinates with one decimal place regardless of server locale. */
+	public static String fmtPos(float x, float y, float z) {
 		return String.format(Locale.US, "(%.1f, %.1f, %.1f)", x, y, z);
 	}
 
-	/** Coloured command failure (same look as {@code RespawnService} failures). */
+	/** Report a command failure to the caller, including the affected respawn id. */
+	public static void fail(Player player, String operation, long respawnId, String detail) {
+		fail(player, operation + " (#" + respawnId + ")", detail);
+	}
+
 	static void fail(Player player, String operation, String detail) {
 		player.sendTextMessage("<color=#ff6666>Failed:</color> " + operation
 				+ "\n  <color=#aaaaaa>" + detail + "</color>");

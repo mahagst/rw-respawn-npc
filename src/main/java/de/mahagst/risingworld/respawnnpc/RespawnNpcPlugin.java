@@ -30,6 +30,7 @@ public class RespawnNpcPlugin extends Plugin implements Listener {
 	private Database database;
 	private RespawnService respawn;
 	private GuardService guard;
+	private boolean listening;
 
 	/**
 	 * Open world DB, create schema, wire respawn + guard.
@@ -43,69 +44,67 @@ public class RespawnNpcPlugin extends Plugin implements Listener {
 			System.out.println("[RespawnNpc] Failed to open SQLite database: " + dbFile);
 			return;
 		}
-		RespawnRepository repository = new RespawnRepository(database);
-		repository.createSchema();
-		respawn = new RespawnService(this, repository);
-		guard = new GuardService(this, repository, respawn::livingNpcForRespawn, respawn::respawnIdForNpc);
-		respawn.setGuardHooks(guard::onBodyReplaced, guard::onRespawnRemoved, guard::onPending);
-		if (!respawn.loadMaps()) {
-			System.out.println("[RespawnNpc] Failed to load respawn rows; plugin not started");
-			abortEnable();
-			return;
+		try {
+			RespawnRepository repository = new RespawnRepository(database);
+			repository.createSchema();
+			respawn = new RespawnService(this, repository);
+			guard = new GuardService(this, repository, respawn);
+			respawn.setGuardHooks(guard::onBodyReplaced, guard::onRespawnRemoved, guard::onPending);
+			Optional<List<RespawnNpc>> rows = respawn.loadMaps();
+			if (rows.isEmpty() || !guard.loadPosts()) {
+				return;
+			}
+			respawn.start(rows.get());
+			guard.startWalks();
+			registerEventListener(this);
+			listening = true;
+		} finally {
+			if (!listening) {
+				tearDown();
+			}
 		}
-		if (!guard.loadPosts()) {
-			System.out.println("[RespawnNpc] Failed to load guard posts; plugin not started");
-			abortEnable();
-			return;
-		}
-		respawn.start();
-		guard.startWalks();
-		registerEventListener(this);
 		System.out.println("[RespawnNpc] enabled (" + dbFile + ")");
 	}
 
-	/** Close DB and drop RAM if load failed before start. */
-	private void abortEnable() {
+	/** Release resources on disable and on partial startup, before the engine resets listeners. */
+	private void tearDown() {
+		if (listening) {
+			listening = false;
+			unregisterEventListener(this);
+		}
 		if (guard != null) {
 			guard.disable();
+			guard = null;
 		}
 		if (respawn != null) {
 			respawn.disable();
+			respawn = null;
 		}
 		if (database != null) {
 			database.close();
 			database = null;
 		}
-		guard = null;
-		respawn = null;
 	}
 
 	/** Tear down guard, cancel respawn timers, close SQLite. */
 	@Override
 	public void onDisable() {
-		if (guard != null) {
-			guard.disable();
-		}
-		if (respawn != null) {
-			respawn.disable();
-		}
-		if (database != null) {
-			database.close();
-		}
+		tearDown();
 		System.out.println("[RespawnNpc] disabled");
 	}
 
 	/**
 	 * Chat command router. Non-plugin commands are ignored.
 	 * Non-allowed players get no reply (command not cancelled for others' plugins).
-	 * Own commands are cancelled after handling.
+	 * Own commands are cancelled before dispatch.
 	 */
 	@EventMethod
 	public void onCommand(PlayerCommandEvent event) {
-		String[] args = event.getCommand().split(" ");
-		if (args.length == 0) {
+		String command = event.getCommand();
+		if (!command.startsWith("/")) {
 			return;
 		}
+		String[] args = command.split(" ");
 		String cmd = args[0].toLowerCase(Locale.ROOT);
 		if (!isOurs(cmd)) {
 			return;
@@ -124,8 +123,6 @@ public class RespawnNpcPlugin extends Plugin implements Listener {
 			case "/respawn-list" -> respawnList(player, args);
 			case "/make-guard" -> guardById(player, args, "/make-guard <id>", guard::makeGuard);
 			case "/guard-remove" -> guardById(player, args, "/guard-remove <id>", guard::removeGuard);
-			default -> {
-			}
 		}
 	}
 
@@ -215,13 +212,8 @@ public class RespawnNpcPlugin extends Plugin implements Listener {
 		Integer timerMinutes = null;
 		int i = 1;
 		if (i < args.length && args[i].startsWith("#")) {
-			String raw = args[i].substring(1);
-			try {
-				respawnId = Long.parseLong(raw);
-			} catch (NumberFormatException e) {
-				return null;
-			}
-			if (respawnId <= 0) {
+			respawnId = parseRespawnIdToken(args[i]);
+			if (respawnId == null) {
 				return null;
 			}
 			i++;
@@ -375,7 +367,11 @@ public class RespawnNpcPlugin extends Plugin implements Listener {
 	 * (same idea as the game's editnpc proximity fallback).
 	 */
 	private void withFocused(Player player, NpcHandler handler) {
+		RespawnService session = respawn;
 		player.getNpcInLineOfSight(LOS_DISTANCE, npc -> {
+			if (respawn != session) {
+				return;
+			}
 			Npc target = npc;
 			if (target == null) {
 				target = findNearestNpc(player, LOS_DISTANCE);

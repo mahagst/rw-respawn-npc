@@ -30,10 +30,7 @@ public final class RespawnService implements Listener {
 	static final int MAX_INTERVAL_SECONDS = 24 * 60 * 60;
 	/** Effective delay when /make-respawn gets 0 or negative minutes (quick test). */
 	static final int MIN_TEST_SECONDS = 1;
-	/**
-	 * Startup overdue and failed-spawn retry delay. Crude 30s loop;
-	 * needs more observation/tests and may get a smarter backoff later.
-	 */
+	/** Delay for overdue rows at startup and failed respawns. */
 	private static final float RETRY_DELAY_SECONDS = 30f;
 	/**
 	 * Values at or above this are treated as legacy unix {@code next_respawn}
@@ -48,64 +45,52 @@ public final class RespawnService implements Listener {
 	private final Map<Long, Long> npcIdToRespawnId = new HashMap<>();
 	/** Per respawn_id: living npc id, interval, pending timer, generation. */
 	private final Map<Long, RespawnState> byRespawnId = new HashMap<>();
-	/** Rows from {@link #loadMaps()} consumed by {@link #start()}. */
-	private List<RespawnNpc> startupRows;
 	/** False after {@link #disable()} so leftover enqueue callbacks no-op. */
 	private boolean running;
 
-	/** Fired after a successful {@link #spawnReplacement} (guard walks if post exists). */
-	private BiConsumer<Long, Npc> onBodyReplaced = (id, npc) -> {
-	};
-	/** Fired after a successful DB delete in {@link #drop} so guard RAM is cleared. */
-	private LongConsumer onRespawnRemoved = id -> {
-	};
-	/** Fired after a death timer is scheduled so guard can drop proximity until respawn. */
-	private LongConsumer onPending = id -> {
-	};
+	private BiConsumer<Long, Npc> onBodyReplaced;
+	private LongConsumer onRespawnRemoved;
+	private LongConsumer onPending;
 
+	/** Create an idle service. Wire guard hooks before starting timers. */
 	public RespawnService(Plugin plugin, RespawnRepository repository) {
 		this.plugin = plugin;
 		this.repository = repository;
 	}
 
 	/**
-	 * Wire guard callbacks. Nulls become no-ops.
+	 * Wire the three required guard callbacks before {@link #start(List)}.
 	 *
-	 * @param onBodyReplaced   after spawn/rebind (respawnId, new body)
+	 * @param onBodyReplaced   after successful snapshot apply (respawnId, new body)
 	 * @param onRespawnRemoved after successful remove (respawnId)
-	 * @param onPending        after a death timer is started (respawnId)
+	 * @param onPending        after a death or retry timer is started (respawnId)
 	 */
 	public void setGuardHooks(
 			BiConsumer<Long, Npc> onBodyReplaced,
 			LongConsumer onRespawnRemoved,
 			LongConsumer onPending) {
-		this.onBodyReplaced = onBodyReplaced != null ? onBodyReplaced : (id, npc) -> {
-		};
-		this.onRespawnRemoved = onRespawnRemoved != null ? onRespawnRemoved : id -> {
-		};
-		this.onPending = onPending != null ? onPending : id -> {
-		};
+		this.onBodyReplaced = onBodyReplaced;
+		this.onRespawnRemoved = onRespawnRemoved;
+		this.onPending = onPending;
 	}
 
 	/**
 	 * Load RAM maps from one {@code findAll}. Does not resume timers or spawn overdue bodies.
 	 *
-	 * @return false if the query failed (logged); RAM is left unchanged
+	 * @return rows for {@link #start(List)}, or an empty optional on query failure
 	 */
-	public boolean loadMaps() {
+	public Optional<List<RespawnNpc>> loadMaps() {
 		Optional<List<RespawnNpc>> all = repository.findAll();
 		if (all.isEmpty()) {
 			System.out.println("[RespawnNpc] Failed to load respawn_npcs");
-			return false;
+			return all;
 		}
 		npcIdToRespawnId.clear();
 		byRespawnId.clear();
-		List<RespawnNpc> rows = all.get();
-		for (RespawnNpc saved : rows) {
+		for (RespawnNpc saved : all.get()) {
 			bind(saved.respawnId(), saved.currentNpcId(), saved.intervalSeconds());
 		}
-		startupRows = rows;
-		return true;
+		return all;
 	}
 
 	/**
@@ -113,46 +98,36 @@ public final class RespawnService implements Listener {
 	 * and register the death listener. Does not spawn synchronously.
 	 * Converts legacy unix {@code next_respawn} values to {@link Server#getIngameTimestamp()} once.
 	 * Call after guard posts are loaded so spawn hooks see posts.
+	 *
+	 * @param rows startup rows returned by {@link #loadMaps()}
 	 */
-	public void start() {
-		running = true;
-		List<RespawnNpc> rows = startupRows;
-		startupRows = null;
-		if (rows != null) {
-			for (RespawnNpc saved : rows) {
-				Long next = saved.nextRespawn();
-				if (next == null) {
-					continue;
-				}
-				next = migrateLegacyNextRespawn(saved.respawnId(), next);
-				if (next == null) {
-					continue;
-				}
-				long now = worldNow();
-				if (next <= now) {
-					scheduleRetry(saved.respawnId());
-				} else {
-					schedule(saved.respawnId(), (next - now) / 1000f);
-				}
+	public void start(List<RespawnNpc> rows) {
+		for (RespawnNpc saved : rows) {
+			if (saved.nextRespawn() == null) {
+				continue;
+			}
+			Long next = migrateLegacyNextRespawn(saved.respawnId(), saved.nextRespawn());
+			if (next != null) {
+				long remainingMs = next - worldNow();
+				schedule(saved.respawnId(), remainingMs <= 0 ? RETRY_DELAY_SECONDS : remainingMs / 1000f);
 			}
 		}
 		plugin.registerEventListener(this);
+		running = true;
 	}
 
 	/**
-	 * Cancel timers, drop RAM maps and {@link #startupRows}, unregister the death listener.
-	 * Safe if {@link #start()} never ran (load-fail abort).
+	 * Cancel timers, drop RAM maps and unregister the death listener.
+	 * Safe if {@link #start(List)} never ran (load-fail abort).
 	 */
 	public void disable() {
-		boolean started = running;
-		running = false;
+		if (running) {
+			running = false;
+			plugin.unregisterEventListener(this);
+		}
 		cancelAllTimers();
 		npcIdToRespawnId.clear();
 		byRespawnId.clear();
-		startupRows = null;
-		if (started) {
-			plugin.unregisterEventListener(this);
-		}
 	}
 
 	/**
@@ -163,7 +138,7 @@ public final class RespawnService implements Listener {
 	public Optional<RespawnNpc> require(Player player, long respawnId) {
 		RespawnRepository.FindResult result = repository.find(respawnId);
 		if (!result.ok()) {
-			commandFail(player, "load", respawnId, "database query failed");
+			RespawnFormat.fail(player, "load", respawnId, "database query failed");
 			return Optional.empty();
 		}
 		if (result.row().isEmpty()) {
@@ -187,28 +162,21 @@ public final class RespawnService implements Listener {
 		return require(player, respawnId);
 	}
 
-	/**
-	 * Living world NPC for a respawn id via RAM {@link RespawnState#npcId} + {@link World#getNpc}.
-	 * Empty if unknown, unloaded, or dead. No DB read.
-	 */
-	public Optional<Npc> livingNpcForRespawn(long respawnId) {
-		RespawnState state = byRespawnId.get(respawnId);
-		if (state == null) {
-			return Optional.empty();
-		}
-		Npc npc = World.getNpc(state.npcId);
-		if (npc == null || npc.isDead()) {
-			return Optional.empty();
-		}
-		return Optional.of(npc);
+	/** Check registration in RAM even if the body is dead or unloaded. */
+	public boolean isRegistered(long respawnId) {
+		return byRespawnId.containsKey(respawnId);
 	}
 
-	/**
-	 * RAM lookup: living body global id -> respawn_id. Empty if this body is not registered.
-	 * Hot path for guard alert events; no DB read.
-	 */
-	public Optional<Long> respawnIdForNpc(long npcId) {
-		return Optional.ofNullable(npcIdToRespawnId.get(npcId));
+	/** Return the current body, or null if unknown, unloaded or dead. No DB read. */
+	public Npc livingNpcForRespawn(long respawnId) {
+		RespawnState state = byRespawnId.get(respawnId);
+		Npc npc = state == null ? null : World.getNpc(state.npcId);
+		return npc != null && !npc.isDead() ? npc : null;
+	}
+
+	/** RAM lookup for guard alerts. Returns null for unregistered bodies. */
+	public Long respawnIdForNpc(long npcId) {
+		return npcIdToRespawnId.get(npcId);
 	}
 
 	/**
@@ -243,7 +211,7 @@ public final class RespawnService implements Listener {
 				npc, spawnPos, yaw, 0L, intervalSeconds, null, System.currentTimeMillis());
 		Optional<Long> id = repository.insert(snapshot);
 		if (id.isEmpty()) {
-			commandFail(player, "make-respawn", "database insert failed");
+			RespawnFormat.fail(player, "make-respawn", "database insert failed");
 			return;
 		}
 		long respawnId = id.get();
@@ -273,7 +241,7 @@ public final class RespawnService implements Listener {
 				return;
 			}
 			if (!repository.setIntervalSeconds(saved.respawnId(), intervalSeconds)) {
-				commandFail(player, "respawn-update timer", saved.respawnId(), "database write failed");
+				RespawnFormat.fail(player, "respawn-update timer", saved.respawnId(), "database write failed");
 				return;
 			}
 			RespawnState state = byRespawnId.get(saved.respawnId());
@@ -321,7 +289,7 @@ public final class RespawnService implements Listener {
 					? repository.replaceSnapshotAndPose(snapshot)
 					: repository.replaceSnapshot(snapshot);
 			if (!ok) {
-				commandFail(
+				RespawnFormat.fail(
 						player,
 						doPose ? "respawn-update all" : "respawn-update snapshot",
 						saved.respawnId(),
@@ -334,11 +302,8 @@ public final class RespawnService implements Listener {
 			return;
 		}
 
-		if (!doPose) {
-			return;
-		}
 		if (!repository.setSpawnPose(saved.respawnId(), posX, posY, posZ, yaw)) {
-			commandFail(player, "respawn-update pose", saved.respawnId(), "database write failed");
+			RespawnFormat.fail(player, "respawn-update pose", saved.respawnId(), "database write failed");
 			return;
 		}
 		player.sendTextMessage("Spawn pose updated (#" + saved.respawnId() + ").");
@@ -351,7 +316,7 @@ public final class RespawnService implements Listener {
 	 */
 	public void now(Player player, RespawnNpc saved) {
 		if (!spawnReplacement(saved)) {
-			commandFail(player, "respawn-now", saved.respawnId(), "could not spawn replacement NPC");
+			RespawnFormat.fail(player, "respawn-now", saved.respawnId(), "could not spawn replacement NPC");
 			scheduleRetry(saved.respawnId());
 			return;
 		}
@@ -361,7 +326,7 @@ public final class RespawnService implements Listener {
 	/** {@code /respawn-remove}: drop DB, timers, guard hook, RAM maps. Living NPC stays in world. */
 	public void remove(Player player, RespawnNpc saved) {
 		if (!drop(saved)) {
-			commandFail(player, "respawn-remove", saved.respawnId(), "database delete failed");
+			RespawnFormat.fail(player, "respawn-remove", saved.respawnId(), "database delete failed");
 			return;
 		}
 		player.sendTextMessage("NPC removed.");
@@ -428,7 +393,7 @@ public final class RespawnService implements Listener {
 	/**
 	 * Timer fired: consume this generation, then load row and {@link #spawnReplacement}.
 	 * Re-checks world time so a session {@link Timer} that fired during pause does not spawn early.
-	 * Failure keeps {@code next_respawn} and schedules {@link #scheduleRetry}.
+	 * Retry an already pending row without overwriting its due time on read or spawn failure.
 	 */
 	private void onRespawnDue(long respawnId, int generation) {
 		if (!running) {
@@ -442,7 +407,7 @@ public final class RespawnService implements Listener {
 		RespawnRepository.FindResult result = repository.find(respawnId);
 		if (!result.ok()) {
 			System.out.println("[RespawnNpc] DB read failed on respawn due #" + respawnId);
-			scheduleRetry(respawnId);
+			schedule(respawnId, RETRY_DELAY_SECONDS);
 			return;
 		}
 		if (result.row().isEmpty()) {
@@ -461,7 +426,7 @@ public final class RespawnService implements Listener {
 			return;
 		}
 		if (!spawnReplacement(saved)) {
-			scheduleRetry(respawnId);
+			schedule(respawnId, RETRY_DELAY_SECONDS);
 		}
 	}
 
@@ -474,7 +439,7 @@ public final class RespawnService implements Listener {
 	 * {@link Plugin#enqueue} tick so the client can ingest the bare spawn packet first
 	 * (immediate apply often drops clothes/weapon until relog). {@link #onBodyReplaced} runs
 	 * after a successful apply. Cancels a still-running timer only after a successful exchange.
-	 * Caller schedules {@link #scheduleRetry} on sync failure; apply failure retries itself.
+	 * Caller schedules a retry on sync failure; apply failure retries itself.
 	 * A failed spawn after the old body was deleted leaves a gap until that retry.
 	 *
 	 * @return false if spawn or DB write failed (apply runs async)
@@ -485,7 +450,6 @@ public final class RespawnService implements Listener {
 		Npc living = World.getNpc(oldId);
 		npcIdToRespawnId.remove(oldId);
 		if (living != null && !living.isDead()) {
-			npcIdToRespawnId.remove(living.getGlobalID());
 			living.delete();
 		}
 		Vector3f pos = new Vector3f(saved.posX(), saved.posY(), saved.posZ());
@@ -506,17 +470,17 @@ public final class RespawnService implements Listener {
 			cancelTimer(state);
 		}
 		npcIdToRespawnId.put(newId, saved.respawnId());
-		// One main-thread tick after spawn; bump to a short Timer if clients still miss gear.
 		plugin.enqueue(() -> applySnapshotAfterSpawn(saved, newId));
 		return true;
 	}
 
 	/**
-	 * Deferred {@link NpcSnapshot#apply} + guard hook. No-op after {@link #disable()}.
-	 * Deletes the body and {@link #scheduleRetry}s if the NPC vanished or apply blows up.
+	 * A remove, replacement or death between spawn and apply owns the new state.
+	 * A stale callback must not re-arm a retry or overwrite a death timer.
 	 */
 	private void applySnapshotAfterSpawn(RespawnNpc saved, long newId) {
-		if (!running) {
+		RespawnState state = byRespawnId.get(saved.respawnId());
+		if (!running || state == null || state.npcId != newId || state.timer != null) {
 			return;
 		}
 		Npc spawned = World.getNpc(newId);
@@ -545,12 +509,18 @@ public final class RespawnService implements Listener {
 		}
 		unbind(saved.respawnId());
 		onRespawnRemoved.accept(saved.respawnId());
-		npcIdToRespawnId.remove(saved.currentNpcId());
 		return true;
 	}
 
-	/** One-shot retry after a failed or overdue spawn. See {@link #RETRY_DELAY_SECONDS}. */
+	/**
+	 * Manual resets can start idle and completeRespawn clears next_respawn before apply.
+	 * Persist a due row first, or onRespawnDue would discard the retry as idle.
+	 */
 	private void scheduleRetry(long respawnId) {
+		if (!repository.setNextRespawn(respawnId, worldNow())) {
+			System.out.println("[RespawnNpc] Failed to persist retry for #" + respawnId);
+			return;
+		}
 		schedule(respawnId, RETRY_DELAY_SECONDS);
 	}
 
@@ -585,15 +555,10 @@ public final class RespawnService implements Listener {
 	}
 
 	private void bind(long respawnId, long npcId, int intervalSeconds) {
-		RespawnState state = byRespawnId.get(respawnId);
-		if (state == null) {
-			state = new RespawnState();
-			byRespawnId.put(respawnId, state);
-		} else if (state.npcId != npcId) {
-			npcIdToRespawnId.remove(state.npcId);
-		}
+		RespawnState state = new RespawnState();
 		state.npcId = npcId;
 		state.intervalSeconds = intervalSeconds;
+		byRespawnId.put(respawnId, state);
 		npcIdToRespawnId.put(npcId, respawnId);
 	}
 
@@ -604,15 +569,6 @@ public final class RespawnService implements Listener {
 		}
 		cancelTimer(state);
 		npcIdToRespawnId.remove(state.npcId);
-	}
-
-	private static void commandFail(Player player, String operation, long respawnId, String detail) {
-		commandFail(player, operation + " (#" + respawnId + ")", detail);
-	}
-
-	private static void commandFail(Player player, String operation, String detail) {
-		player.sendTextMessage("<color=#ff6666>Failed:</color> " + operation
-				+ "\n  <color=#aaaaaa>" + detail + "</color>");
 	}
 
 	/**

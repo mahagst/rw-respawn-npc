@@ -9,17 +9,18 @@ See root [`AGENTS.md`](../AGENTS.md) for chat language, Javadoc, and disable rul
 ```text
 RespawnNpcPlugin   -- lifecycle, admin, commands, LoS/#id focus
 RespawnService     -- timers, death -> schedule, spawn/apply; update flags
-RespawnFormat      -- info/list chat lines
+RespawnFormat      -- info/list chat lines, coordinates and command failures
 guard/             -- GuardService (Listener) + GuardPost (RAM)
 RespawnRepository  -- SQLite: respawn_npcs + guard_posts
 NpcSnapshot        -- capture / apply settable fields
 Pose               -- lookYaw / faceYaw (respawn must not import guard)
-SqliteSchema       -- ensureColumn
 ```
 
 Enable: open world db -> schema -> services -> `setGuardHooks` ->  
-`loadMaps` / `loadPosts` -> `start` / `startWalks` -> command listener.  
-Load failure: `abortEnable()` (no timers/walks). No second plugin / guard.db.
+`loadMaps` / `loadPosts` -> `start(rows)` / `startWalks` -> command listener.  
+Pass the rows from `loadMaps` directly to `start` after both loads succeed.  
+Failed enable and disable share `tearDown()`: unregister listeners, stop timers,  
+clear RAM and close SQLite. Ignore focus callbacks from a previous session.
 
 ## Flow
 ```text
@@ -27,8 +28,8 @@ Load failure: `abortEnable()` (no timers/walks). No second plugin / guard.db.
 2. Store respawn_id + npc id + spawn pose + snapshot + interval
 3. Optional /make-guard <id> at watch post
 4. NpcDeathEvent -> next_respawn = world time + interval; one-shot Timer
-5. Timer -> re-check world time -> spawn + apply + rebind
-6. Guard return-to-post: at post -> face + snap + lock;
+5. Timer -> re-check world time -> spawn + rebind -> enqueue snapshot apply
+6. Guard return-to-post: at post -> face + lock + snap;
    else moveTo and poll position until arrival.
 7. NpcAlertChangeEvent: alerted -> combat (cancelMoveTo, unlock);
    None -> leave combat -> resume return-to-post
@@ -37,7 +38,8 @@ Load failure: `abortEnable()` (no timers/walks). No second plugin / guard.db.
 Death never overwrites the snapshot.
 
 ## Commands
-Admins only. Ignore silently otherwise (do not cancel). Auto-respawn silent.  
+Admins and `ALLOWED_UIDS` only. Ignore others silently (do not cancel).  
+Auto-respawn is silent.  
 Command failures -> chat to that admin; runtime failures -> `System.out` only.  
 No name clash with RespawnChest (`/make-refill`, `/refill-*`).
 
@@ -49,7 +51,7 @@ No name clash with RespawnChest (`/make-refill`, `/refill-*`).
 | `/respawn-update all`             | Snapshot + pose (one SQL write)               |
 | `/respawn-update timer <minutes>` | Interval only (pending not restarted)         |
 | `/respawn-update #id ...`         | Same modes by id (`#` required)               |
-| `/respawn-now [#id]`              | Spawn now; delete live body after success     |
+| `/respawn-now [#id]`              | Delete live body first, then spawn now        |
 | `/respawn-remove [#id]`           | Drop row + timer + guard; NPC stays           |
 | `/respawn-info [#id]`             | Interval, pending/retry, positions            |
 | `/respawn-list`                   | All entries; see pending / retry / due labels |
@@ -75,7 +77,8 @@ Interval: `0` or less -> `MIN_TEST_SECONDS`; else cap at **86400** s.
 - Clothes serialize; skin null-safe for animals; equipped with Modifier.
 - Behaviour / attack reaction: `set*` if overridden, else `reset*`.
 - `/respawn-now`: unbind old npc id from RAM **before** `delete()`.
-- Timer work bound to generation (respawn) or Watch identity (guard).
+- Timer generation invalidates work already queued when the timer was killed.
+- Skip queued apply after removal, replacement, a new death timer or disable.
 
 ```text
 NpcDeathEvent
@@ -84,8 +87,9 @@ NpcDeathEvent
   -> one-shot Timer; onPending -> guard drops combat + watch
   -> onRespawnDue: re-check world time, spawn + complete + rebind,
      then enqueue one tick: apply snapshot + onBodyReplaced
-  -> spawn/DB fail: delete default body if any; scheduleRetry 30s
-  -> apply fail (async): delete body; scheduleRetry 30s
+  -> pending read/spawn failure: keep due time, retry after 30 s
+  -> failed manual spawn or deferred apply: persist next_respawn = world now,
+     then retry after 30 s; log and do not start a new timer if the write fails
 ```
 
 At most one pending Timer per `respawn_id`. Startup migrates legacy unix  
@@ -97,8 +101,8 @@ bodies synchronously in `start`. Do not spawn missing idle bodies
 Status: `combat` / `walking` / `at post` (list may show `away` if off-post  
 without a watch -- no auto-resume). Combat and pending skip walk.
 
-One arrive poll (0.5 s) runs only while walk watches exist. Within 0.5 world
-units (XZ): face post yaw, snap, lock. If still short 30 s after `moveTo`,
+One arrive poll (0.5 s) runs only while walk watches exist. Within 0.5 world  
+units (XZ): face post yaw, lock, snap. If still short 30 s after `moveTo`,  
 reissue it. Combat skips the poll.
 
 Combat (event only):
@@ -112,10 +116,10 @@ Startup: at post -> lock; off-post -> walk; pending/missing skipped.
 One file per world. `foreign_keys=ON`, `journal_mode=DELETE`. Close on disable  
 (no WAL checkpoint).
 
-RAM: `npcIdToRespawnId`, `byRespawnId` (`RespawnState`). Guard posts + watches  
-- combat set in `GuardService`. Death filter uses RAM (no full-row DB).  
-DB writes only on enable load / make / remove / updates. Writes return false on  
-SQL failure; RAM/chat only after success.
+`RespawnService` owns `npcIdToRespawnId` and `byRespawnId` (`RespawnState`).  
+`GuardService` uses these RAM lookups for alerts and `/make-guard` without  
+loading snapshot BLOBs. Guard posts, watches, combat and pending stay in guard RAM.  
+Death events filter by body id in RAM before persisting the due time.
 
 ```text
 respawn_npcs:
@@ -130,8 +134,8 @@ guard_posts:
   pos_x/y/z, yaw                   -- independent of spawn pose
 ```
 
-Schema evolution: `CREATE TABLE IF NOT EXISTS` + permanent `ensureColumn`.  
-Template: [`_tools/templates/SqliteSchema.java`](../_tools/templates/SqliteSchema.java).
+`createSchema` uses `CREATE TABLE IF NOT EXISTS`. For the first column migration,  
+use [`_tools/templates/SqliteSchema.java`](../_tools/templates/SqliteSchema.java).
 
 ## Build
 Java **25**. JAR `RespawnNpc` -> `plugins/RespawnNpc/`.  
