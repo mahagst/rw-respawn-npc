@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongFunction;
 
+import de.mahagst.risingworld.respawnnpc.PluginLog;
 import de.mahagst.risingworld.respawnnpc.Pose;
 import de.mahagst.risingworld.respawnnpc.RespawnRepository;
 import net.risingworld.api.Plugin;
@@ -27,9 +28,9 @@ import net.risingworld.api.utils.Vector3f;
  * Guard posts, watches, walk/turn/lock. Hot path never hits the DB;
  * persistence is load on enable / save on make / clear on remove.
  * <p>
- * Flow: after spawn (or {@code /make-guard}), wait briefly, {@code moveTo} the post,
- * far-poll until within {@value #NEAR_DIST}, then near-poll until {@value #ARRIVE_DIST},
- * step-turn to post yaw, then {@code setLocked(true)}.
+ * Flow: after spawn, wait briefly, then {@code moveTo} the post and poll its distance.
+ * Within {@value #NEAR_DIST}, add the faster near poll. Arrival within {@value #ARRIVE_DIST}
+ * starts the turn to post yaw, then {@code setLocked(true)}.
  * While walking (including turn), a {@link Watch} is kept in {@link #watches}; after lock the watch is removed.
  * Walk {@code moveTo} is re-issued after {@link #WALK_TIMEOUT_SECONDS} without arrive.
  * <p>
@@ -42,7 +43,7 @@ public final class GuardService implements Listener {
 	/** Delay after body spawn before issuing {@code moveTo} (lets the body settle). */
 	private static final float SETTLE_SECONDS = 2f;
 	/** Horizontal arrive threshold in world units (xz) -- start turn/lock. */
-	private static final float ARRIVE_DIST = 0.1f;
+	private static final float ARRIVE_DIST = 0.5f;
 	private static final float ARRIVE_DIST_SQ = ARRIVE_DIST * ARRIVE_DIST;
 	/** Within this xz distance the near-poll runs (faster arrive checks). */
 	private static final float NEAR_DIST = 1f;
@@ -116,6 +117,7 @@ public final class GuardService implements Listener {
 		for (GuardPost post : all.get()) {
 			posts.put(post.respawnId(), post);
 		}
+		PluginLog.guard("loadPosts count=" + posts.size());
 		return true;
 	}
 
@@ -125,13 +127,17 @@ public final class GuardService implements Listener {
 	 * Missing bodies (unloaded chunk) are skipped until a later respawn/{@code /respawn-now}.
 	 */
 	public void startWalks() {
+		PluginLog.guard("startWalks posts=" + posts.size());
 		for (GuardPost post : new ArrayList<>(posts.values())) {
 			long respawnId = post.respawnId();
 			if (watches.containsKey(respawnId) || combat.contains(respawnId) || pending.contains(respawnId)) {
+				PluginLog.guard("#" + respawnId + " startWalks skipped watch=" + watches.containsKey(respawnId)
+						+ " combat=" + combat.contains(respawnId) + " pending=" + pending.contains(respawnId));
 				continue;
 			}
 			Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
 			if (live.isEmpty()) {
+				PluginLog.guard("#" + respawnId + " startWalks skipped (no living body)");
 				continue;
 			}
 			Npc npc = live.get();
@@ -144,6 +150,7 @@ public final class GuardService implements Listener {
 		if (!listening) {
 			plugin.registerEventListener(this);
 			listening = true;
+			PluginLog.guard("event listener registered");
 		}
 		System.out.println("[RespawnNpc/Guard] enabled");
 	}
@@ -153,6 +160,7 @@ public final class GuardService implements Listener {
 	 * clear watches and RAM posts.
 	 */
 	public void disable() {
+		PluginLog.guard("disable listening=" + listening + " watches=" + watches.size() + " posts=" + posts.size());
 		if (listening) {
 			plugin.unregisterEventListener(this);
 			listening = false;
@@ -185,8 +193,12 @@ public final class GuardService implements Listener {
 		}
 		long respawnId = mapped.get();
 		if (!posts.containsKey(respawnId) || pending.contains(respawnId)) {
+			PluginLog.guard("#" + respawnId + " alert ignored hasPost=" + posts.containsKey(respawnId)
+					+ " pending=" + pending.contains(respawnId));
 			return;
 		}
+		PluginLog.guard("#" + respawnId + " alert " + event.getOldAlertState() + " -> " + event.getNewAlertState()
+				+ " npc=" + npc.getGlobalID() + " pos=" + fmtPos(npc.getPosition()) + " locked=" + npc.isLocked());
 		if (event.getNewAlertState() == Npc.AlertState.None) {
 			leaveCombat(respawnId, null);
 		} else {
@@ -201,6 +213,8 @@ public final class GuardService implements Listener {
 	 * @param npc       newly spawned body
 	 */
 	public void onBodyReplaced(long respawnId, Npc npc) {
+		PluginLog.guard("#" + respawnId + " onBodyReplaced npc=" + (npc == null ? "-" : npc.getGlobalID())
+				+ " hasPost=" + posts.containsKey(respawnId));
 		leaveCombat(respawnId, npc);
 	}
 
@@ -208,6 +222,7 @@ public final class GuardService implements Listener {
 	 * Death timer started: drop this id from combat/walk until a new body exists.
 	 */
 	public void onPending(long respawnId) {
+		PluginLog.guard("#" + respawnId + " onPending");
 		pending.add(respawnId);
 		stopWatch(respawnId);
 		combat.remove(respawnId);
@@ -218,6 +233,7 @@ public final class GuardService implements Listener {
 	 * DB cascade for {@code guard_posts} is handled by the repository delete.
 	 */
 	public void onRespawnRemoved(long respawnId) {
+		PluginLog.guard("#" + respawnId + " onRespawnRemoved");
 		stopWatch(respawnId);
 		combat.remove(respawnId);
 		pending.remove(respawnId);
@@ -295,6 +311,8 @@ public final class GuardService implements Listener {
 		leaveCombat(respawnId, null);
 		GuardPost post = new GuardPost(respawnId, pos.x, pos.y, pos.z, yaw);
 		posts.put(respawnId, post);
+		PluginLog.guard("#" + respawnId + " makeGuard npc=" + live.getGlobalID()
+				+ " post=" + fmtPos(pos) + " yaw=" + yaw);
 		if (isAtPost(live.getPosition(), post)) {
 			finishArrive(respawnId, live.getGlobalID(), post);
 		} else {
@@ -316,6 +334,7 @@ public final class GuardService implements Listener {
 			commandFail(player, "guard-remove", respawnId, "database delete failed");
 			return;
 		}
+		PluginLog.guard("#" + respawnId + " removeGuard");
 		stopWatch(respawnId);
 		combat.remove(respawnId);
 		posts.remove(respawnId);
@@ -329,10 +348,12 @@ public final class GuardService implements Listener {
 	 */
 	private void scheduleWalk(long respawnId, long npcId, float delaySeconds) {
 		if (combat.contains(respawnId)) {
+			PluginLog.guard("#" + respawnId + " scheduleWalk skipped (combat) npc=" + npcId);
 			return;
 		}
 		Watch watch = putWatch(respawnId, npcId);
 		watch.nextDueMs = System.currentTimeMillis() + (long) (delaySeconds * 1000f);
+		PluginLog.guard("#" + respawnId + " scheduleWalk npc=" + npcId + " settle=" + delaySeconds + "s");
 	}
 
 	/**
@@ -340,6 +361,7 @@ public final class GuardService implements Listener {
 	 * (issues {@code moveTo} if not already at post).
 	 */
 	private void startWalk(long respawnId, long npcId) {
+		PluginLog.guard("#" + respawnId + " startWalk npc=" + npcId);
 		scheduleWalk(respawnId, npcId, 0f);
 		walkTick(respawnId);
 	}
@@ -360,17 +382,22 @@ public final class GuardService implements Listener {
 		GuardPost post = posts.get(respawnId);
 		Npc live = liveNpc(respawnId, watch);
 		if (post == null || live == null) {
+			PluginLog.guard("#" + respawnId + " walkTick abort post=" + (post != null) + " live=" + (live != null));
 			stopWatch(respawnId);
 			return;
 		}
 		Vector3f pos = live.getPosition();
 		float distSq = distSqXZ(pos, post);
 		if (distSq <= ARRIVE_DIST_SQ) {
+			PluginLog.guard("#" + respawnId + " walkTick -> arrive npc=" + live.getGlobalID()
+					+ " pos=" + fmtPos(pos) + " distanceXZ=" + Math.sqrt(distSq));
 			finishArrive(respawnId, live.getGlobalID(), post);
 			return;
 		}
 		long now = System.currentTimeMillis();
 		if (!watch.dispatched) {
+			PluginLog.guard("#" + respawnId + " moveTo npc=" + live.getGlobalID() + " from=" + fmtPos(pos)
+					+ " target=" + fmtPos(post.x(), post.y(), post.z()));
 			sendToPost(live, post);
 			watch.dispatched = true;
 			watch.moveIssuedAtMs = now;
@@ -378,6 +405,9 @@ public final class GuardService implements Listener {
 			// Timeout is wall-clock since last moveTo, not "no progress". A walking NPC
 			// can still get a fresh command. No active-moveTo query yet; a new call is
 			// assumed to replace the target.
+			PluginLog.guard("#" + respawnId + " re-issue moveTo npc=" + live.getGlobalID() + " from=" + fmtPos(pos)
+					+ " target=" + fmtPos(post.x(), post.y(), post.z())
+					+ " elapsedMs=" + (now - watch.moveIssuedAtMs));
 			sendToPost(live, post);
 			watch.moveIssuedAtMs = now;
 		}
@@ -400,12 +430,14 @@ public final class GuardService implements Listener {
 				-1,
 				() -> plugin.enqueue(this::globalTick));
 		globalTimer.start();
+		PluginLog.guard("far arrive poll started interval=" + TICK_SECONDS + "s");
 	}
 
 	/** Kill and null the far arrive timer. */
 	private void stopGlobalTick() {
 		if (globalTimer != null && !globalTimer.isKilled()) {
 			globalTimer.kill();
+			PluginLog.guard("far arrive poll stopped");
 		}
 		globalTimer = null;
 	}
@@ -423,11 +455,13 @@ public final class GuardService implements Listener {
 				-1,
 				() -> plugin.enqueue(this::nearTick));
 		nearTimer.start();
+		PluginLog.guard("near arrive poll started interval=" + NEAR_TICK_SECONDS + "s");
 	}
 
 	private void stopNearTick() {
 		if (nearTimer != null && !nearTimer.isKilled()) {
 			nearTimer.kill();
+			PluginLog.guard("near arrive poll stopped");
 		}
 		nearTimer = null;
 	}
@@ -438,8 +472,10 @@ public final class GuardService implements Listener {
 	 */
 	private void enterCombat(long respawnId) {
 		if (!combat.add(respawnId)) {
+			PluginLog.guard("#" + respawnId + " enterCombat skipped (already in combat)");
 			return;
 		}
+		PluginLog.guard("#" + respawnId + " enterCombat walking=" + watches.containsKey(respawnId));
 		Npc live = livingNpcByRespawnId.apply(respawnId).orElse(null);
 		if (watches.containsKey(respawnId)) {
 			if (live != null) {
@@ -459,6 +495,8 @@ public final class GuardService implements Listener {
 	 */
 	private void leaveCombat(long respawnId, Npc newBody) {
 		boolean wasCombat = combat.remove(respawnId);
+		PluginLog.guard("#" + respawnId + " leaveCombat wasCombat=" + wasCombat
+				+ " newBody=" + (newBody == null ? "-" : newBody.getGlobalID()));
 		if (newBody != null) {
 			pending.remove(respawnId);
 			if (!posts.containsKey(respawnId)) {
@@ -477,6 +515,7 @@ public final class GuardService implements Listener {
 		}
 		Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
 		if (live.isEmpty()) {
+			PluginLog.guard("#" + respawnId + " leaveCombat aborted (no living body)");
 			return;
 		}
 		Npc npc = live.get();
@@ -535,10 +574,12 @@ public final class GuardService implements Listener {
 	 */
 	private void finishArrive(long respawnId, long npcId, GuardPost post) {
 		if (combat.contains(respawnId)) {
+			PluginLog.guard("#" + respawnId + " finishArrive skipped (combat)");
 			return;
 		}
 		Npc live = World.getNpc(npcId);
 		if (live == null || live.isDead()) {
+			PluginLog.guard("#" + respawnId + " finishArrive aborted (body gone) npc=" + npcId);
 			stopWatch(respawnId);
 			return;
 		}
@@ -560,6 +601,8 @@ public final class GuardService implements Listener {
 	 * Bounded repeating turn timer on the same {@link Watch}, then {@link #scheduleLock}.
 	 */
 	private void startTurn(long respawnId, Watch watch, float fromYaw, float toYaw) {
+		PluginLog.guard("#" + respawnId + " startTurn npc=" + watch.npcId
+				+ " steps=" + TURN_STEPS + " from=" + fromYaw + " to=" + toYaw);
 		watch.turnFromYaw = fromYaw;
 		watch.turnToYaw = toYaw;
 		watch.turnStep = 0;
@@ -576,10 +619,12 @@ public final class GuardService implements Listener {
 
 	private void turnTick(long respawnId, Watch watch) {
 		if (watches.get(respawnId) != watch) {
+			PluginLog.guard("#" + respawnId + " turnTick aborted (watch gone) npc=" + watch.npcId);
 			return;
 		}
 		Npc live = World.getNpc(watch.npcId);
 		if (live == null || live.isDead()) {
+			PluginLog.guard("#" + respawnId + " turnTick aborted (body gone) npc=" + watch.npcId);
 			stopWatch(respawnId);
 			return;
 		}
@@ -589,28 +634,37 @@ public final class GuardService implements Listener {
 		}
 		float t = watch.turnStep / (float) TURN_STEPS;
 		Pose.faceYaw(live, lerpYaw(watch.turnFromYaw, watch.turnToYaw, t));
+		PluginLog.guard("#" + respawnId + " turnTick step=" + watch.turnStep + "/" + TURN_STEPS);
 		if (watch.turnStep >= TURN_STEPS) {
 			scheduleLock(respawnId, watch);
 		}
 	}
 
 	private void scheduleLock(long respawnId, Watch watch) {
+		PluginLog.guard("#" + respawnId + " scheduleLock delay=" + LOCK_AFTER_TURN_SECONDS + "s");
 		killTimer(watch);
 		Watch captured = watch;
 		Timer lockDelay = new Timer(1f, LOCK_AFTER_TURN_SECONDS, 0, () -> plugin.enqueue(() -> {
 			if (watches.get(respawnId) != captured) {
+				PluginLog.guard("#" + respawnId + " lockDelay aborted (watch gone) npc=" + captured.npcId);
 				return;
 			}
 			Npc still = World.getNpc(captured.npcId);
 			GuardPost post = posts.get(respawnId);
 			if (still == null || still.isDead() || post == null || combat.contains(respawnId)) {
+				PluginLog.guard("#" + respawnId + " lockDelay aborted post=" + (post != null)
+						+ " combat=" + combat.contains(respawnId) + " live=" + (still != null && !still.isDead()));
 				stopWatch(respawnId);
 				return;
 			}
-			if (!isAtPost(still.getPosition(), post)) {
+			Vector3f pos = still.getPosition();
+			if (!isAtPost(pos, post)) {
+				PluginLog.guard("#" + respawnId + " lockDelay not at post pos=" + fmtPos(pos) + " -> startWalk");
 				startWalk(respawnId, still.getGlobalID());
 				return;
 			}
+			PluginLog.guard("#" + respawnId + " lockAtPost npc=" + captured.npcId
+					+ " from=" + fmtPos(pos) + " to=" + fmtPos(post.x(), post.y(), post.z()));
 			still.setLocked(true);
 			// Snap after lock -- fixes the visual position glitch at the post.
 			still.setPosition(new Vector3f(post.x(), post.y(), post.z()));
@@ -672,6 +726,9 @@ public final class GuardService implements Listener {
 	/** Remove watch and kill its one-shot turn/lock timer if any. */
 	private void stopWatch(long respawnId) {
 		Watch watch = watches.remove(respawnId);
+		if (watch != null) {
+			PluginLog.guard("#" + respawnId + " stopWatch npc=" + watch.npcId + " hadTimer=" + (watch.timer != null));
+		}
 		killTimer(watch);
 		nearWatches.remove(respawnId);
 		if (watches.isEmpty()) {
@@ -717,11 +774,17 @@ public final class GuardService implements Listener {
 	}
 
 	private static void unlockIfNeeded(Npc npc) {
-		if (npc.isLocked()) {
+		boolean wasLocked = npc.isLocked();
+		if (wasLocked) {
 			npc.setLocked(false);
 		}
-		if (npc.isStatic()) {
+		boolean wasStatic = npc.isStatic();
+		if (wasStatic) {
 			npc.setStatic(false);
+		}
+		if (wasLocked || wasStatic) {
+			PluginLog.guard("unlockIfNeeded npc=" + npc.getGlobalID()
+					+ " wasLocked=" + wasLocked + " wasStatic=" + wasStatic);
 		}
 	}
 
@@ -730,8 +793,10 @@ public final class GuardService implements Listener {
 	 * Unlock first: a locked body would otherwise stay glued to the post.
 	 */
 	private static void cancelMove(Npc npc) {
+		PluginLog.guard("cancelMoveTo npc=" + npc.getGlobalID() + " pos=" + fmtPos(npc.getPosition()));
 		unlockIfNeeded(npc);
-		npc.cancelMoveTo();
+		boolean cancelled = npc.cancelMoveTo();
+		PluginLog.guard("cancelMoveTo result=" + cancelled + " npc=" + npc.getGlobalID());
 	}
 
 	/** Squared horizontal (xz) distance to the post, or +inf if position missing. */
@@ -752,7 +817,11 @@ public final class GuardService implements Listener {
 		return distSqXZ(pos, post) <= ARRIVE_DIST_SQ;
 	}
 
-	/** US-locale {@code (x, y, z)} with one decimal for chat. */
+	/** US-locale {@code (x, y, z)} with one decimal for debug output. */
+	private static String fmtPos(Vector3f pos) {
+		return pos == null ? "-" : fmtPos(pos.x, pos.y, pos.z);
+	}
+
 	private static String fmtPos(float x, float y, float z) {
 		return String.format(Locale.US, "(%.1f, %.1f, %.1f)", x, y, z);
 	}

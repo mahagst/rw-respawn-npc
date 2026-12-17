@@ -19,8 +19,9 @@ are restored. Secondary hand + pregnancy are capture-only for later APIs.
 3. Run `/make-respawn <minutes>`.
 4. On death: one-shot timer (**world time** -- pause / empty idle do not count).
 5. On due: spawn at **saved player pose**, apply snapshot.
-6. Optional guard (`/make-guard`): walk to post, lock facing on arrival; alert  
-   events pause the walk (`cancelMoveTo`) until calm, then lock or walk back.
+6. Optional guard (`/make-guard`): turn and lock if already at the post;  
+   otherwise walk back and check position more often near the post.  
+   Alert events interrupt the walk; the guard resumes once calm.
 
 Notes:
 - Snapshot at register / `/respawn-update`, never on death.
@@ -46,7 +47,7 @@ chat or `^` console **with** `/`.
 | `/respawn-remove [#id]`           | Unregister; living NPC stays                              |
 | `/respawn-info [#id]`             | Interval, pending, spawn/current pos                      |
 | `/respawn-list`                   | All registered NPCs                                       |
-| `/respawn-list timer`             | Active walk ticks + combat set                            |
+| `/respawn-list timer`             | Combat set + active walk watches                          |
 | `/make-guard <id>`                | Guard post = your pose; walk + lock on arrive             |
 | `/guard-remove <id>`              | Clear guard post                                          |
 

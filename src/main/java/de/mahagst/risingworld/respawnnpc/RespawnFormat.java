@@ -17,10 +17,10 @@ final class RespawnFormat {
 	/**
 	 * One coloured chat line: state, interval, spawn/post/now positions.
 	 *
-	 * @param hasTimer     RAM one-shot timer is live for this id
-	 * @param worldNowMs   {@code Server.getIngameTimestamp()}
-	 * @param guardStatus  {@code GuardService#statusOf}, or blank if not a guard
-	 * @param guardPostPos formatted post coords, or blank if none
+	 * @param hasTimer          RAM one-shot timer is live for this id
+	 * @param worldNowMs        {@code Server.getIngameTimestamp()}
+	 * @param guardStatus       {@code GuardService#statusOf}, or blank if not a guard
+	 * @param guardPostPos      formatted post coords, or blank if none
 	 */
 	static String formatEntry(
 			RespawnNpc saved,

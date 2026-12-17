@@ -4,8 +4,6 @@ Open items only. Done work lives in code + [AGENTS.md](AGENTS.md).
 ## Open
 - More NPC status labels (pending, stuck, ...) if list/info needs them
 - Chunk events to batch NPCs in one area instead of per-NPC arrive polls
-- Arrive event / callback from the API would drop walk far/near polls
-
 ## Discuss
 - Generation timers: is `timer == null` + kill enough, or is generation still  
   needed against races after cancel?
@@ -17,3 +15,5 @@ Open items only. Done work lives in code + [AGENTS.md](AGENTS.md).
 - Combat via `NpcAlertChangeEvent` + `cancelMoveTo` (no proximity bands)
 - Calm resume: lock if at post, else walk immediately
 - Return tick removed (no always-on wander scan)
+- Far/near arrival polls restored. The post Area experiment missed arrivals
+  on Blackpearl, leaving retries to a single position check every 30 s.

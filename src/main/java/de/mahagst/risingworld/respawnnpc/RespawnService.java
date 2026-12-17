@@ -118,6 +118,7 @@ public final class RespawnService implements Listener {
 		running = true;
 		List<RespawnNpc> rows = startupRows;
 		startupRows = null;
+		int pendingCount = 0;
 		if (rows != null) {
 			for (RespawnNpc saved : rows) {
 				Long next = saved.nextRespawn();
@@ -128,6 +129,7 @@ public final class RespawnService implements Listener {
 				if (next == null) {
 					continue;
 				}
+				pendingCount++;
 				long now = worldNow();
 				if (next <= now) {
 					scheduleRetry(saved.respawnId());
@@ -136,6 +138,7 @@ public final class RespawnService implements Listener {
 				}
 			}
 		}
+		PluginLog.respawn("start maps=" + byRespawnId.size() + " pendingTimers=" + pendingCount);
 		plugin.registerEventListener(this);
 	}
 
@@ -145,6 +148,7 @@ public final class RespawnService implements Listener {
 	 */
 	public void disable() {
 		boolean started = running;
+		PluginLog.respawn("disable started=" + started + " maps=" + byRespawnId.size());
 		running = false;
 		cancelAllTimers();
 		npcIdToRespawnId.clear();
@@ -248,6 +252,8 @@ public final class RespawnService implements Listener {
 		}
 		long respawnId = id.get();
 		bind(respawnId, npc.getGlobalID(), intervalSeconds);
+		PluginLog.respawn("#" + respawnId + " register npc=" + npc.getGlobalID()
+				+ " interval=" + intervalSeconds + "s");
 		player.sendTextMessage("Respawn NPC created (#" + respawnId + "). Interval: " + intervalSeconds + "s"
 				+ " (spawn at your position)");
 	}
@@ -280,6 +286,7 @@ public final class RespawnService implements Listener {
 			if (state != null) {
 				state.intervalSeconds = intervalSeconds;
 			}
+			PluginLog.respawn("#" + saved.respawnId() + " update timer=" + intervalSeconds + "s");
 			player.sendTextMessage("Interval updated to " + intervalSeconds + "s (#" + saved.respawnId() + ").");
 			return;
 		}
@@ -328,6 +335,8 @@ public final class RespawnService implements Listener {
 						"database write failed");
 				return;
 			}
+			PluginLog.respawn("#" + saved.respawnId() + " update "
+					+ (doPose ? "snapshot+pose" : "snapshot"));
 			player.sendTextMessage(doPose
 					? "Snapshot and spawn pose updated (#" + saved.respawnId() + ")."
 					: "Snapshot updated (#" + saved.respawnId() + ").");
@@ -341,6 +350,7 @@ public final class RespawnService implements Listener {
 			commandFail(player, "respawn-update pose", saved.respawnId(), "database write failed");
 			return;
 		}
+		PluginLog.respawn("#" + saved.respawnId() + " update pose");
 		player.sendTextMessage("Spawn pose updated (#" + saved.respawnId() + ").");
 	}
 
@@ -350,6 +360,7 @@ public final class RespawnService implements Listener {
 	 * Failed spawn schedules {@link #scheduleRetry} so the RAM timer stays in place.
 	 */
 	public void now(Player player, RespawnNpc saved) {
+		PluginLog.respawn("#" + saved.respawnId() + " now (force replace)");
 		if (!spawnReplacement(saved)) {
 			commandFail(player, "respawn-now", saved.respawnId(), "could not spawn replacement NPC");
 			scheduleRetry(saved.respawnId());
@@ -360,6 +371,7 @@ public final class RespawnService implements Listener {
 
 	/** {@code /respawn-remove}: drop DB, timers, guard hook, RAM maps. Living NPC stays in world. */
 	public void remove(Player player, RespawnNpc saved) {
+		PluginLog.respawn("#" + saved.respawnId() + " remove");
 		if (!drop(saved)) {
 			commandFail(player, "respawn-remove", saved.respawnId(), "database delete failed");
 			return;
@@ -400,8 +412,11 @@ public final class RespawnService implements Listener {
 		}
 		RespawnState state = byRespawnId.get(respawnId);
 		if (state == null || state.timer != null) {
+			PluginLog.respawn("#" + respawnId + " death ignored state=" + (state != null)
+					+ " timer=" + (state != null && state.timer != null));
 			return;
 		}
+		PluginLog.respawn("#" + respawnId + " death npc=" + npcId + " interval=" + state.intervalSeconds + "s");
 		if (!repository.setNextRespawn(respawnId, worldNow() + state.intervalSeconds * 1000L)) {
 			System.out.println("[RespawnNpc] Failed to persist next_respawn for #" + respawnId);
 			return;
@@ -432,12 +447,16 @@ public final class RespawnService implements Listener {
 	 */
 	private void onRespawnDue(long respawnId, int generation) {
 		if (!running) {
+			PluginLog.respawn("#" + respawnId + " due ignored (not running) gen=" + generation);
 			return;
 		}
 		RespawnState state = byRespawnId.get(respawnId);
 		if (state == null || state.generation != generation) {
+			PluginLog.respawn("#" + respawnId + " due ignored state=" + (state != null)
+					+ " gen=" + generation + " stateGen=" + (state != null ? state.generation : -1));
 			return;
 		}
+		PluginLog.respawn("#" + respawnId + " due gen=" + generation);
 		cancelTimer(state);
 		RespawnRepository.FindResult result = repository.find(respawnId);
 		if (!result.ok()) {
@@ -446,20 +465,25 @@ public final class RespawnService implements Listener {
 			return;
 		}
 		if (result.row().isEmpty()) {
+			PluginLog.respawn("#" + respawnId + " due row missing -> unbind");
 			unbind(respawnId);
 			return;
 		}
 		RespawnNpc saved = result.row().get();
 		Long next = saved.nextRespawn();
 		if (next == null) {
+			PluginLog.respawn("#" + respawnId + " due next_respawn null");
 			return;
 		}
 		long now = worldNow();
 		if (next > now) {
-			schedule(respawnId, (next - now) / 1000f);
+			float delay = (next - now) / 1000f;
+			PluginLog.respawn("#" + respawnId + " due early (pause?) reschedule " + delay + "s");
+			schedule(respawnId, delay);
 			return;
 		}
 		if (!spawnReplacement(saved)) {
+			PluginLog.respawn("#" + respawnId + " due spawn failed -> retry");
 			scheduleRetry(respawnId);
 		}
 	}
@@ -480,10 +504,13 @@ public final class RespawnService implements Listener {
 		RespawnState state = byRespawnId.get(saved.respawnId());
 		long oldId = saved.currentNpcId();
 		Npc living = World.getNpc(oldId);
+		PluginLog.respawn("#" + saved.respawnId() + " spawnReplacement oldNpc=" + oldId
+				+ " living=" + (living != null && !living.isDead()));
 		npcIdToRespawnId.remove(oldId);
 		if (living != null && !living.isDead()) {
 			npcIdToRespawnId.remove(living.getGlobalID());
 			living.delete();
+			PluginLog.respawn("#" + saved.respawnId() + " deleted living body " + oldId);
 		}
 		Vector3f pos = new Vector3f(saved.posX(), saved.posY(), saved.posZ());
 		Quaternion rot = new Quaternion().fromAngles(0f, saved.yaw(), 0f);
@@ -511,6 +538,8 @@ public final class RespawnService implements Listener {
 			cancelTimer(state);
 		}
 		npcIdToRespawnId.put(newId, saved.respawnId());
+		PluginLog.respawn("#" + saved.respawnId() + " spawn ok newNpc=" + newId
+				+ " pos=(" + saved.posX() + "," + saved.posY() + "," + saved.posZ() + ")");
 		onBodyReplaced.accept(saved.respawnId(), spawned);
 		return true;
 	}
@@ -535,11 +564,13 @@ public final class RespawnService implements Listener {
 	private void schedule(long respawnId, float delaySeconds) {
 		RespawnState state = byRespawnId.get(respawnId);
 		if (state == null) {
+			PluginLog.respawn("#" + respawnId + " schedule skipped (no state)");
 			return;
 		}
 		cancelTimer(state);
 		int generation = state.generation;
 		float delay = Math.max(delaySeconds, 0.1f);
+		PluginLog.respawn("#" + respawnId + " schedule delay=" + delay + "s gen=" + generation);
 		Timer timer = new Timer(1f, delay, 0, () -> plugin.enqueue(() -> onRespawnDue(respawnId, generation)));
 		state.timer = timer;
 		timer.start();
@@ -572,15 +603,18 @@ public final class RespawnService implements Listener {
 		state.npcId = npcId;
 		state.intervalSeconds = intervalSeconds;
 		npcIdToRespawnId.put(npcId, respawnId);
+		PluginLog.respawn("#" + respawnId + " bind npc=" + npcId + " interval=" + intervalSeconds + "s");
 	}
 
 	private void unbind(long respawnId) {
 		RespawnState state = byRespawnId.remove(respawnId);
 		if (state == null) {
+			PluginLog.respawn("#" + respawnId + " unbind skipped (no state)");
 			return;
 		}
 		cancelTimer(state);
 		npcIdToRespawnId.remove(state.npcId);
+		PluginLog.respawn("#" + respawnId + " unbind oldNpc=" + state.npcId);
 	}
 
 	private static void commandFail(Player player, String operation, long respawnId, String detail) {

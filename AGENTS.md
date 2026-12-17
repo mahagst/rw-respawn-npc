@@ -28,9 +28,10 @@ Load failure: `abortEnable()` (no timers/walks). No second plugin / guard.db.
 3. Optional /make-guard <id> at watch post
 4. NpcDeathEvent -> next_respawn = world time + interval; one-shot Timer
 5. Timer -> re-check world time -> spawn + apply + rebind
-6. Guard: settle 2s -> moveTo post -> arrive (xz <= 0.1) -> turn + lock
+6. Guard return-to-post: at post -> turn and lock;
+   else moveTo and poll position until arrival.
 7. NpcAlertChangeEvent: alerted -> combat (cancelMoveTo, unlock);
-   None -> leave combat (lock if at post, else walk now)
+   None -> leave combat -> resume return-to-post
 ```
 
 Death never overwrites the snapshot.
@@ -94,16 +95,18 @@ bodies synchronously in `start`. Do not spawn missing idle bodies
 Status: `combat` / `walking` / `at post` (list may show `away` if off-post  
 without a watch -- no auto-resume). Combat and pending skip walk.
 
-Walk: `moveTo` -> far poll 2 s until within 1 m -> near poll 0.25 s until  
-arrive (`dist^2 <= 0.1^2` xz) -> turn -> lock + `setPosition` post. Re-`moveTo`  
-after 30 s without arrive. Watch only while walking.
+Arrival polls are active only while guard watches exist. The far poll checks
+due walks every 2 s; within 1 world unit (XZ), the near poll also checks every
+0.25 s. Within 0.1 units, start the turn and lock. If still outside that
+threshold 30 s of wall-clock time after `moveTo`, reissue it. Polls skip guards
+that are turning or in combat.
 
 Combat (event only):
 - `NpcAlertChangeEvent` != `None` -> `enterCombat` (`cancelMoveTo`, unlock, drop watch)
 - `None` -> `leaveCombat` (at post -> turn/lock; else walk now)
 - `onBodyReplaced` -> settle+walk if post exists; `onPending` clears combat/watch
 
-Startup: at post -> lock; off-post -> walk; pending/missing skipped.
+Startup: at post -> turn and lock; off-post -> walk; pending/missing skipped.
 
 ## Persistence: SQLite
 One file per world. `foreign_keys=ON`, `journal_mode=DELETE`. Close on disable  
