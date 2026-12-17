@@ -6,7 +6,7 @@
 
   <groupId>de.mahagst.risingworld</groupId>
   <artifactId>rw-respawn-npc</artifactId>
-  <version>1.0.2</version>
+  <version>1.1.0</version>
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

@@ -3,6 +3,19 @@ All notable changes to RespawnNpc are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);  
 versioning follows [SemVer](https://semver.org/).
 
+## [1.1.0] - 2026-12-17
+### Added
+- Guard combat driven by `NpcAlertChangeEvent` (`cancelMoveTo`, unlock; calm resumes walk).
+### Changed
+- Return-to-post: single 0.5 s arrive poll while watches exist; face, lock, snap at post.
+- Snapshot apply deferred one tick after spawn so clients keep clothes/weapon.
+- Failed apply / manual spawn retry persists `next_respawn` before the 30 s timer.
+- Plugin enable/disable shares `tearDown` (unregister command listener, clear services, close DB).
+- Guard uses `RespawnService` RAM lookups; `/make-guard` no longer loads full snapshot rows.
+### Removed
+- Proximity combat bands and always-on return tick.
+- Unused `SqliteSchema` helper (tables still via `CREATE TABLE IF NOT EXISTS`).
+
 ## [1.0.2] - 2026-12-16
 ### Changed
 - Target Plugin API raised to **0.9.4.5**.
@@ -51,7 +64,8 @@ versioning follows [SemVer](https://semver.org/).
 - `SqliteSchema.ensureColumn` for schema evolution.
 - Optional `#id` targeting for several commands.
 
-[1.0.2]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.1...HEAD
+[1.1.0]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.2...v1.1.0
+[1.0.2]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/mahagst/rw-respawn-npc/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/mahagst/rw-respawn-npc/compare/v0.9.3...v1.0.0
 [0.9.3]: https://github.com/mahagst/rw-respawn-npc/compare/v0.8.7...v0.9.3
