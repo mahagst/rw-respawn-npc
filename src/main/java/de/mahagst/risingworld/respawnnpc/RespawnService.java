@@ -204,6 +204,14 @@ public final class RespawnService implements Listener {
 	}
 
 	/**
+	 * RAM lookup: living body global id -> respawn_id. Empty if this body is not registered.
+	 * Hot path for guard alert events; no DB read.
+	 */
+	public Optional<Long> respawnIdForNpc(long npcId) {
+		return Optional.ofNullable(npcIdToRespawnId.get(npcId));
+	}
+
+	/**
 	 * Convert admin minutes to stored seconds: {@code <=0} -> {@link #MIN_TEST_SECONDS},
 	 * else minutes*60 capped at {@link #MAX_INTERVAL_SECONDS}.
 	 */

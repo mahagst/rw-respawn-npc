@@ -13,9 +13,11 @@ import java.util.function.LongFunction;
 import de.mahagst.risingworld.respawnnpc.Pose;
 import de.mahagst.risingworld.respawnnpc.RespawnRepository;
 import net.risingworld.api.Plugin;
-import net.risingworld.api.Server;
 import net.risingworld.api.Timer;
 import net.risingworld.api.World;
+import net.risingworld.api.events.EventMethod;
+import net.risingworld.api.events.Listener;
+import net.risingworld.api.events.npc.NpcAlertChangeEvent;
 import net.risingworld.api.objects.Npc;
 import net.risingworld.api.objects.Player;
 import net.risingworld.api.utils.Quaternion;
@@ -32,13 +34,12 @@ import net.risingworld.api.utils.Vector3f;
  * A slow return tick sends living {@code away} guards back to the post ({@code startWalk}).
  * Walk {@code moveTo} is re-issued after {@link #WALK_TIMEOUT_SECONDS} without arrive.
  * <p>
- * Combat: idle scan of player-to-post distance, medium/fast bands, then {@code isAlerted}
- * enters {@code combat} (walk cancelled). Combat NPCs are ignored by walk/return ticks.
- * Leaving combat (same body) puts the id back in {@code medium}; {@code away} until return.
- * {@code isAlerted} is gated at walk/{@code moveTo} and lock. Fast band is only for
- * walking or at-post bodies. Pending death timers drop out of proximity until a new body.
+ * Combat: {@link NpcAlertChangeEvent} enters/leaves {@code combat} (walk cancelled via
+ * {@link Npc#cancelMoveTo()}). Walk/return ticks also gate on {@link Npc#isAlerted()} as a
+ * safety belt. Combat NPCs are ignored by walk/return ticks. Pending death timers drop out
+ * until a new body.
  */
-public final class GuardService {
+public final class GuardService implements Listener {
 	/** Delay after body spawn before issuing {@code moveTo} (lets the body settle). */
 	private static final float SETTLE_SECONDS = 2f;
 	/** Horizontal arrive threshold in world units (xz) -- start turn/lock. */
@@ -56,49 +57,28 @@ public final class GuardService {
 	private static final long WALK_TIMEOUT_MS = (long) (WALK_TIMEOUT_SECONDS * 1000f);
 	/** Slow scan: living {@code away} guards get {@link #startWalk}. */
 	private static final float RETURN_SECONDS = 10f;
-	/** Player-to-post scan while posts exist. */
-	private static final float PROX_IDLE_SECONDS = 30f;
-	/** Posts with a player within {@link #MEDIUM_DIST}. */
-	private static final float PROX_MEDIUM_SECONDS = 2f;
-	/** NPCs with a player within {@link #FAST_DIST}; checks {@code isAlerted}. */
-	private static final float PROX_FAST_SECONDS = 0.25f;
-	/** Combat NPCs: leave when no longer alerted. */
-	private static final float COMBAT_SECONDS = 12f;
-	/** Player-to-post xz: enter/keep medium band. */
-	private static final float MEDIUM_DIST = 160f;
-	private static final float MEDIUM_DIST_SQ = MEDIUM_DIST * MEDIUM_DIST;
-	/** Player-to-NPC xz: enter fast / alert check. */
-	private static final float FAST_DIST = 56f;
-	private static final float FAST_DIST_SQ = FAST_DIST * FAST_DIST;
 	/** Number of discrete yaw steps when facing the post (API has no turn animation). */
 	private static final int TURN_STEPS = 8;
 	private static final float TURN_STEP_SECONDS = 0.05f;
 	/** Short pause after the last turn step before locking. */
 	private static final float LOCK_AFTER_TURN_SECONDS = 0.25f;
-	/**
-	 * When true, {@code isAlerted} cancels walk via {@link #enterCombat} (proximity bands + walk gates).
-	 * Needed because an active API {@code moveTo} still prioritizes the walk target over combat.
-	 */
-	private static final boolean INTERCEPT_ALERTED = true;
 
 	private final Plugin plugin;
 	private final RespawnRepository repository;
 	/** Resolves the living world NPC for a respawn id (RAM map in RespawnService). */
 	private final LongFunction<Optional<Npc>> livingNpcByRespawnId;
+	/** Living body global id -> respawn_id (RAM map in RespawnService). */
+	private final LongFunction<Optional<Long>> respawnIdByNpcId;
 
 	/** respawnId -> post. Cleared on {@link #disable()}. */
 	private final Map<Long, GuardPost> posts = new HashMap<>();
 	/** Active walks: respawnId -> watch. Absent after lock is not automatically "at post". */
 	private final Map<Long, Watch> watches = new HashMap<>();
-	/** Posts with a player within {@link #MEDIUM_DIST} (not combat). */
-	private final Set<Long> medium = new HashSet<>();
-	/** Living guards with a player within {@link #FAST_DIST} (not combat). */
-	private final Set<Long> fast = new HashSet<>();
 	/** Alerted guards; walk/return ticks skip these. */
 	private final Set<Long> combat = new HashSet<>();
 	/** Walkers already within {@link #NEAR_DIST}; the 0.25s tick iterates only this set. */
 	private final Set<Long> nearWatches = new HashSet<>();
-	/** Death-timer pending; kept out of medium/fast until {@link #onBodyReplaced}. */
+	/** Death-timer pending; kept out of walk/return until {@link #onBodyReplaced}. */
 	private final Set<Long> pending = new HashSet<>();
 	/** Far arrive-poll; running only while {@link #watches} is not empty. */
 	private Timer globalTimer;
@@ -106,27 +86,24 @@ public final class GuardService {
 	private Timer nearTimer;
 	/** Slow away-return scan; running only while {@link #posts} is not empty. */
 	private Timer returnTimer;
-	/** Player-to-post scan; running only while {@link #posts} is not empty. */
-	private Timer idleProximityTimer;
-	/** Medium band; running only while {@link #medium} is not empty. */
-	private Timer mediumTimer;
-	/** Fast alert check; running only while {@link #fast} is not empty. */
-	private Timer fastTimer;
-	/** Combat leave check; running only while {@link #combat} is not empty. */
-	private Timer combatTimer;
+	/** True after {@link #startWalks()} registered this as an event listener. */
+	private boolean listening;
 
 	/**
 	 * @param plugin               host plugin (enqueue + timers)
 	 * @param repository           DB for make/remove guard post
 	 * @param livingNpcByRespawnId lookup living body without a full-row DB read
+	 * @param respawnIdByNpcId     living body global id -> respawn_id (alert event filter)
 	 */
 	public GuardService(
 			Plugin plugin,
 			RespawnRepository repository,
-			LongFunction<Optional<Npc>> livingNpcByRespawnId) {
+			LongFunction<Optional<Npc>> livingNpcByRespawnId,
+			LongFunction<Optional<Long>> respawnIdByNpcId) {
 		this.plugin = plugin;
 		this.repository = repository;
 		this.livingNpcByRespawnId = livingNpcByRespawnId;
+		this.respawnIdByNpcId = respawnIdByNpcId;
 	}
 
 	/**
@@ -170,19 +147,23 @@ public final class GuardService {
 			}
 		}
 		startReturnTickIfNeeded();
-		startIdleProximityIfNeeded();
+		if (!listening) {
+			plugin.registerEventListener(this);
+			listening = true;
+		}
 		System.out.println("[RespawnNpc/Guard] enabled");
 	}
 
 	/**
-	 * Stop all ticks, kill any turn timers, clear watches, proximity sets and RAM posts.
+	 * Stop all ticks, unregister alert listener, kill any turn timers,
+	 * clear watches and RAM posts.
 	 */
 	public void disable() {
+		if (listening) {
+			plugin.unregisterEventListener(this);
+			listening = false;
+		}
 		stopReturnTick();
-		stopIdleProximity();
-		stopMediumTick();
-		stopFastTick();
-		stopCombatTick();
 		stopNearTick();
 		stopGlobalTick();
 		for (Watch watch : watches.values()) {
@@ -191,10 +172,33 @@ public final class GuardService {
 		watches.clear();
 		nearWatches.clear();
 		posts.clear();
-		medium.clear();
-		fast.clear();
 		combat.clear();
 		pending.clear();
+	}
+
+	/**
+	 * Engine alert state changed. Only guards with a post; non-guards ignored via RAM maps.
+	 * {@code None} -> leave combat; any alerted state ({@link Npc#isAlerted()}) -> enter combat.
+	 */
+	@EventMethod
+	public void onNpcAlertChange(NpcAlertChangeEvent event) {
+		Npc npc = event.getNpc();
+		if (npc == null) {
+			return;
+		}
+		Optional<Long> mapped = respawnIdByNpcId.apply(npc.getGlobalID());
+		if (mapped.isEmpty()) {
+			return;
+		}
+		long respawnId = mapped.get();
+		if (!posts.containsKey(respawnId) || pending.contains(respawnId)) {
+			return;
+		}
+		if (event.getNewAlertState() == Npc.AlertState.None) {
+			leaveCombat(respawnId, null);
+		} else {
+			enterCombat(respawnId);
+		}
 	}
 
 	/**
@@ -208,12 +212,12 @@ public final class GuardService {
 	}
 
 	/**
-	 * Death timer started: drop this id from proximity bands until a new body exists.
+	 * Death timer started: drop this id from combat/walk until a new body exists.
 	 */
 	public void onPending(long respawnId) {
 		pending.add(respawnId);
 		stopWatch(respawnId);
-		dropProximity(respawnId);
+		combat.remove(respawnId);
 	}
 
 	/**
@@ -222,12 +226,11 @@ public final class GuardService {
 	 */
 	public void onRespawnRemoved(long respawnId) {
 		stopWatch(respawnId);
-		dropProximity(respawnId);
+		combat.remove(respawnId);
 		pending.remove(respawnId);
 		posts.remove(respawnId);
 		if (posts.isEmpty()) {
 			stopReturnTick();
-			stopIdleProximity();
 		}
 	}
 
@@ -304,7 +307,6 @@ public final class GuardService {
 		GuardPost post = new GuardPost(respawnId, pos.x, pos.y, pos.z, yaw);
 		posts.put(respawnId, post);
 		startReturnTickIfNeeded();
-		startIdleProximityIfNeeded();
 		if (isAtPost(live.getPosition(), post)) {
 			finishArrive(respawnId, live.getGlobalID(), post);
 		} else {
@@ -327,11 +329,10 @@ public final class GuardService {
 			return;
 		}
 		stopWatch(respawnId);
-		dropProximity(respawnId);
+		combat.remove(respawnId);
 		posts.remove(respawnId);
 		if (posts.isEmpty()) {
 			stopReturnTick();
-			stopIdleProximity();
 		}
 		player.sendTextMessage("Guard removed (#" + respawnId + ").");
 	}
@@ -394,9 +395,8 @@ public final class GuardService {
 			watch.moveIssuedAtMs = now;
 		} else if (now - watch.moveIssuedAtMs >= WALK_TIMEOUT_MS) {
 			// Timeout is wall-clock since last moveTo, not "no progress". A walking NPC
-			// can still get a fresh command. API has no active-moveTo query (0.9.4);
-			// a new call is assumed to replace the target. If the engine later exposes
-			// progress / active-move, couple retry to stalled movement instead.
+			// can still get a fresh command. No active-moveTo query yet; a new call is
+			// assumed to replace the target.
 			sendToPost(live, post);
 			watch.moveIssuedAtMs = now;
 		}
@@ -473,148 +473,33 @@ public final class GuardService {
 		returnTimer = null;
 	}
 
-	private void startIdleProximityIfNeeded() {
-		if (!INTERCEPT_ALERTED || posts.isEmpty()) {
-			return;
-		}
-		if (idleProximityTimer != null && !idleProximityTimer.isKilled()) {
-			return;
-		}
-		idleProximityTimer = new Timer(
-				PROX_IDLE_SECONDS,
-				0f,
-				-1,
-				() -> plugin.enqueue(this::idleScan));
-		idleProximityTimer.start();
-	}
-
-	private void stopIdleProximity() {
-		if (idleProximityTimer != null && !idleProximityTimer.isKilled()) {
-			idleProximityTimer.kill();
-		}
-		idleProximityTimer = null;
-	}
-
-	private void startMediumTickIfNeeded() {
-		if (medium.isEmpty()) {
-			return;
-		}
-		if (mediumTimer != null && !mediumTimer.isKilled()) {
-			return;
-		}
-		mediumTimer = new Timer(
-				PROX_MEDIUM_SECONDS,
-				0f,
-				-1,
-				() -> plugin.enqueue(this::mediumTick));
-		mediumTimer.start();
-	}
-
-	private void stopMediumTick() {
-		if (mediumTimer != null && !mediumTimer.isKilled()) {
-			mediumTimer.kill();
-		}
-		mediumTimer = null;
-	}
-
-	private void startFastTickIfNeeded() {
-		if (fast.isEmpty()) {
-			return;
-		}
-		if (fastTimer != null && !fastTimer.isKilled()) {
-			return;
-		}
-		fastTimer = new Timer(
-				PROX_FAST_SECONDS,
-				0f,
-				-1,
-				() -> plugin.enqueue(this::fastTick));
-		fastTimer.start();
-	}
-
-	private void stopFastTick() {
-		if (fastTimer != null && !fastTimer.isKilled()) {
-			fastTimer.kill();
-		}
-		fastTimer = null;
-	}
-
-	private void startCombatTickIfNeeded() {
-		if (combat.isEmpty()) {
-			return;
-		}
-		if (combatTimer != null && !combatTimer.isKilled()) {
-			return;
-		}
-		combatTimer = new Timer(
-				COMBAT_SECONDS,
-				0f,
-				-1,
-				() -> plugin.enqueue(this::combatTick));
-		combatTimer.start();
-	}
-
-	private void stopCombatTick() {
-		if (combatTimer != null && !combatTimer.isKilled()) {
-			combatTimer.kill();
-		}
-		combatTimer = null;
-	}
-
-	private void dropProximity(long respawnId) {
-		medium.remove(respawnId);
-		fast.remove(respawnId);
-		combat.remove(respawnId);
-		stopBandTimersIfEmpty();
-	}
-
-	private void stopBandTimersIfEmpty() {
-		if (medium.isEmpty()) {
-			stopMediumTick();
-		}
-		if (fast.isEmpty()) {
-			stopFastTick();
-		}
-		if (combat.isEmpty()) {
-			stopCombatTick();
-		}
-	}
-
 	/**
-	 * Cancel walk, unlock, drop watch. Walk/return ticks skip this id until {@link #leaveCombat}.
+	 * Cancel walk via {@link Npc#cancelMoveTo()}, unlock, drop watch.
+	 * Walk/return ticks skip this id until {@link #leaveCombat}.
 	 */
 	private void enterCombat(long respawnId) {
-		if (!INTERCEPT_ALERTED) {
-			return;
-		}
 		if (!combat.add(respawnId)) {
 			return;
 		}
-		medium.remove(respawnId);
-		fast.remove(respawnId);
-		stopBandTimersIfEmpty();
 		Npc live = livingNpcByRespawnId.apply(respawnId).orElse(null);
 		if (watches.containsKey(respawnId)) {
 			if (live != null) {
-				cancelWalkInPlace(live);
+				cancelMove(live);
 			}
 			stopWatch(respawnId);
 		} else if (live != null) {
 			unlockIfNeeded(live);
 		}
-		startCombatTickIfNeeded();
 	}
 
 	/**
-	 * Leave combat and either settle a new body or return the same body to {@code medium}/{@code away}.
+	 * Leave combat and either settle a new body or leave the same body as {@code away}/{@code at post}.
+	 * Return tick picks up away guards; event drives this for calm-down.
 	 *
 	 * @param newBody replacement NPC after spawn, or {@code null} when the same body left combat
 	 */
 	private void leaveCombat(long respawnId, Npc newBody) {
-		boolean wasCombat = combat.remove(respawnId);
-		if (wasCombat && combat.isEmpty()) {
-			stopCombatTick();
-		}
+		combat.remove(respawnId);
 		if (newBody != null) {
 			pending.remove(respawnId);
 			if (!posts.containsKey(respawnId)) {
@@ -622,152 +507,7 @@ public final class GuardService {
 				return;
 			}
 			scheduleWalk(respawnId, newBody.getGlobalID(), SETTLE_SECONDS);
-			return;
 		}
-		if (wasCombat) {
-			if (medium.add(respawnId)) {
-				startMediumTickIfNeeded();
-			}
-		}
-	}
-
-	/**
-	 * Every {@value #PROX_IDLE_SECONDS}s: player-to-post xz. Within {@link #MEDIUM_DIST} -> medium set.
-	 */
-	private void idleScan() {
-		if (idleProximityTimer == null) {
-			return;
-		}
-		List<Vector3f> players = onlinePlayerPositions();
-		for (GuardPost post : posts.values()) {
-			long respawnId = post.respawnId();
-			if (combat.contains(respawnId) || pending.contains(respawnId)) {
-				continue;
-			}
-			if (hasPlayerWithin(post.x(), post.z(), MEDIUM_DIST_SQ, players)) {
-				if (medium.add(respawnId)) {
-					startMediumTickIfNeeded();
-				}
-			} else {
-				medium.remove(respawnId);
-				fast.remove(respawnId);
-			}
-		}
-		stopBandTimersIfEmpty();
-	}
-
-	/**
-	 * Every {@value #PROX_MEDIUM_SECONDS}s: keep medium while a player is within post range;
-	 * promote to fast when a walking or at-post NPC has a player within {@link #FAST_DIST}.
-	 */
-	private void mediumTick() {
-		if (mediumTimer == null) {
-			return;
-		}
-		List<Vector3f> players = onlinePlayerPositions();
-		for (Long respawnId : new ArrayList<>(medium)) {
-			if (combat.contains(respawnId) || pending.contains(respawnId)) {
-				medium.remove(respawnId);
-				fast.remove(respawnId);
-				continue;
-			}
-			GuardPost post = posts.get(respawnId);
-			if (post == null || !hasPlayerWithin(post.x(), post.z(), MEDIUM_DIST_SQ, players)) {
-				medium.remove(respawnId);
-				fast.remove(respawnId);
-				continue;
-			}
-			Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-			if (live.isEmpty()) {
-				fast.remove(respawnId);
-				continue;
-			}
-			Npc npc = live.get();
-			Vector3f npcPos = npc.getPosition();
-			boolean alertCheck = watches.containsKey(respawnId) || isAtPost(npcPos, post);
-			if (alertCheck && hasPlayerWithin(npcPos, FAST_DIST_SQ, players)) {
-				if (fast.add(respawnId)) {
-					startFastTickIfNeeded();
-				}
-			} else {
-				fast.remove(respawnId);
-			}
-		}
-		stopBandTimersIfEmpty();
-	}
-
-	/**
-	 * Every {@value #PROX_FAST_SECONDS}s: {@code isAlerted} -> {@link #enterCombat}.
-	 */
-	private void fastTick() {
-		if (fastTimer == null) {
-			return;
-		}
-		for (Long respawnId : new ArrayList<>(fast)) {
-			if (combat.contains(respawnId)) {
-				fast.remove(respawnId);
-				continue;
-			}
-			Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-			if (live.isEmpty()) {
-				continue;
-			}
-			if (live.get().isAlerted()) {
-				enterCombat(respawnId);
-			}
-		}
-		stopBandTimersIfEmpty();
-	}
-
-	/**
-	 * Every {@value #COMBAT_SECONDS}s: missing/dead or {@code !isAlerted} -> {@link #leaveCombat}.
-	 */
-	private void combatTick() {
-		if (combatTimer == null) {
-			return;
-		}
-		for (Long respawnId : new ArrayList<>(combat)) {
-			Optional<Npc> live = livingNpcByRespawnId.apply(respawnId);
-			if (live.isEmpty() || !live.get().isAlerted()) {
-				leaveCombat(respawnId, null);
-			}
-		}
-	}
-
-	private static List<Vector3f> onlinePlayerPositions() {
-		Player[] all = Server.getAllPlayers();
-		if (all == null || all.length == 0) {
-			return List.of();
-		}
-		List<Vector3f> out = new ArrayList<>(all.length);
-		for (Player player : all) {
-			if (player == null) {
-				continue;
-			}
-			Vector3f pos = player.getPosition();
-			if (pos != null) {
-				out.add(pos);
-			}
-		}
-		return out;
-	}
-
-	private static boolean hasPlayerWithin(Vector3f pos, float radiusSq, List<Vector3f> positions) {
-		if (pos == null) {
-			return false;
-		}
-		return hasPlayerWithin(pos.x, pos.z, radiusSq, positions);
-	}
-
-	private static boolean hasPlayerWithin(float x, float z, float radiusSq, List<Vector3f> positions) {
-		for (Vector3f pos : positions) {
-			float dx = pos.x - x;
-			float dz = pos.z - z;
-			if (dx * dx + dz * dz <= radiusSq) {
-				return true;
-			}
-		}
-		return false;
 	}
 
 	/**
@@ -1024,10 +764,9 @@ public final class GuardService {
 	 * Unlock and un-static if needed, then {@link Npc#moveTo} the post xyz.
 	 * Does not change rotation; facing is applied on arrive.
 	 * <p>
-	 * The API exposes no active-moveTo query or cancel. Calling {@code moveTo} again is assumed
-	 * to discard the previous target (Rising World 0.9.4). If the engine later queues targets
-	 * or reports movement progress, couple the 30s re-issue to stalled movement instead of
-	 * wall-clock since the last command.
+	 * Re-issue after {@link #WALK_TIMEOUT_SECONDS} assumes a new {@code moveTo} replaces the
+	 * previous target. No active-moveTo query yet; if the engine later reports progress,
+	 * couple retry to stalled movement instead of wall-clock since the last command.
 	 */
 	private static void sendToPost(Npc npc, GuardPost post) {
 		if (npc == null || post == null) {
@@ -1047,16 +786,12 @@ public final class GuardService {
 	}
 
 	/**
-	 * Stop walking by issuing {@code moveTo} at the current position.
-	 * API has no cancel; a new {@code moveTo} replaces the previous target (0.9.4).
+	 * Drop pending {@code moveTo} so combat behaviour can take over immediately.
+	 * Unlock first: a locked body would otherwise stay glued to the post.
 	 */
-	private static void cancelWalkInPlace(Npc npc) {
+	private static void cancelMove(Npc npc) {
 		unlockIfNeeded(npc);
-		Vector3f pos = npc.getPosition();
-		if (pos == null) {
-			return;
-		}
-		npc.moveTo(new Vector3f(pos.x, pos.y, pos.z));
+		npc.cancelMoveTo();
 	}
 
 	/** Squared horizontal (xz) distance to the post, or +inf if position missing. */
@@ -1098,26 +833,11 @@ public final class GuardService {
 				RETURN_SECONDS,
 				isRunning(returnTimer),
 				"posts=" + posts.size()));
-		out.append('\n').append(timerLine(
-				"idle",
-				PROX_IDLE_SECONDS,
-				isRunning(idleProximityTimer),
-				"posts=" + posts.size()));
-		out.append('\n').append(timerLine(
-				"medium",
-				PROX_MEDIUM_SECONDS,
-				isRunning(mediumTimer),
-				formatIds(medium)));
-		out.append('\n').append(timerLine(
-				"fast",
-				PROX_FAST_SECONDS,
-				isRunning(fastTimer),
-				formatIds(fast)));
-		out.append('\n').append(timerLine(
-				"combat",
-				COMBAT_SECONDS,
-				isRunning(combatTimer),
-				formatIds(combat)));
+		out.append('\n').append("  <color=#ffffff>" + padRight("combat", 10) + "</color> "
+				+ (combat.isEmpty()
+						? "<color=#888888>off</color>"
+						: "<color=#66ff88>ON</color>")
+				+ "  <color=#cccccc>" + formatIds(combat) + "</color>");
 		out.append('\n').append(timerLine(
 				"walk far",
 				TICK_SECONDS,

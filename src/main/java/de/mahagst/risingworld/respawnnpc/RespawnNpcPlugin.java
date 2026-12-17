@@ -46,7 +46,7 @@ public class RespawnNpcPlugin extends Plugin implements Listener {
 		RespawnRepository repository = new RespawnRepository(database);
 		repository.createSchema();
 		respawn = new RespawnService(this, repository);
-		guard = new GuardService(this, repository, respawn::livingNpcForRespawn);
+		guard = new GuardService(this, repository, respawn::livingNpcForRespawn, respawn::respawnIdForNpc);
 		respawn.setGuardHooks(guard::onBodyReplaced, guard::onRespawnRemoved, guard::onPending);
 		if (!respawn.loadMaps()) {
 			System.out.println("[RespawnNpc] Failed to load respawn rows; plugin not started");
